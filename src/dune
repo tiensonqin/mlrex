@@ -1,6 +1,6 @@
 (executable
  (name main)
- (modules main lui_window_text demo_app)
+ (modules main lui_window_text demo_app terminal_app)
  (libraries
   lui.window
     lui

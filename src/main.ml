@@ -125,7 +125,7 @@ type drv = {
   mutable metal : Lui_metal.t option;
   mutable display_link : bool;
   renderer_cell : Lui_host.renderer ref;
-  app : (Demo_app.model, Demo_app.action) Lui_app.reducer_app;
+  app : (Terminal_app.model, Terminal_app.action) Lui_app.reducer_app;
   a11y : Lui_a11y.t;
   mutable drop_seen : int;
   reqs_seen : (string, int) Hashtbl.t;
@@ -155,7 +155,7 @@ let iter_no = ref 0
 (* Model actions the macOS shell layer queues out-of-band (menu-bar
    icon menu): the event drain sends them into the focused window's
    app on the next frame, same as pointer input. *)
-let pending : Demo_app.action Queue.t = Queue.create ()
+let pending : Terminal_app.action Queue.t = Queue.create ()
 
 (* ---------- per-window helpers ---------- *)
 
@@ -312,7 +312,7 @@ let poll_drop (s : surf) =
   | Some (_, payload, seq) when seq <> s.driver.drop_seen ->
     s.driver.drop_seen <- seq;
     log "drop: payload=%s" payload;
-    ignore (Lui_app.send s.driver.app (Demo_app.Dropped payload))
+    ignore (Lui_app.send s.driver.app (Terminal_app.Dropped payload))
   | _ -> ()
 
 (* Side effects the demo requests through the model: a counter bump
@@ -330,13 +330,13 @@ let poll_driver (s : surf) =
       if n > seen then begin Hashtbl.replace d.reqs_seen name n; true end
       else false
     in
-    if req_hit "notify" m.Demo_app.req_notify then begin
+    if req_hit "notify" m.Terminal_app.req_notify then begin
       let posted, detail =
         Lui_shell.notify ~id:"demo" ~title:"lui_window"
           ~body:"notification from the native demo" () in
       log "shell notify: posted=%b (%s)" posted detail
     end;
-    if req_hit "clipboard" m.Demo_app.req_clipboard then begin
+    if req_hit "clipboard" m.Terminal_app.req_clipboard then begin
       let text =
         Printf.sprintf "lui_window %dx%d renderer=%s frames=%d"
           s.Multi.drawable_w s.Multi.drawable_h
@@ -345,7 +345,7 @@ let poll_driver (s : surf) =
       log "shell clipboard: wrote %d chars (ok=%b)" (String.length text)
         (Lui_shell.clipboard_write text)
     end;
-    if req_hit "a11y" m.Demo_app.req_a11y then begin
+    if req_hit "a11y" m.Terminal_app.req_a11y then begin
       let names =
         List.map
           (fun n -> Lui_a11y.role_name n.Lui_a11y.role)
@@ -354,7 +354,7 @@ let poll_driver (s : surf) =
         (String.concat ", " names)
     end;
     Lui_shell.set_dock_badge
-      (match m.Demo_app.items with
+      (match m.Terminal_app.items with
        | [] -> None
        | l -> Some (string_of_int (List.length l)))
   end
@@ -382,7 +382,7 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
         log "display_stats: time_s=%.6f displayed_frames=%d fps=%.2f"
           t0 displayed_frames fps;
         ignore (Lui_app.send d.app
-          (Demo_app.Badge (Printf.sprintf "%s — %.0f fps"
+          (Terminal_app.Badge (Printf.sprintf "%s — %.0f fps"
             (!(d.renderer_cell)).Lui_host.name fps))))
    | _ -> ());
   profile_layout_ms := 0.;
@@ -735,21 +735,9 @@ let open_window ~title ~idx =
     Assembly.backend asm
       (Lui_protocol.profile Lui_protocol.MacOS Lui_protocol.GenericHost)
   in
-  let app = Demo_app.create backend in
+  let app = Terminal_app.create backend in
   ignore (Lui_app.start app);
   ignore (Lui_app.flush app);
-  (* A second window should not look like a clone: cycle each extra
-     window onto a different demo tab (deterministic, so the headless
-     checksum stays stable). *)
-  if idx > 0 then
-    ignore
-      (Lui_app.send app
-         (Demo_app.Tab
-            (match idx mod 4 with
-             | 0 -> Demo_app.Lists
-             | 1 -> Demo_app.Overlays
-             | 2 -> Demo_app.Deco
-             | _ -> Demo_app.Controls)));
   (* Priming paint: syncs the flex engine and renders once so the
      hit-test mirror and scroll caps see real rects. *)
   ignore (Assembly.repaint asm);
@@ -810,7 +798,7 @@ let open_window ~title ~idx =
   if not !headless then
     ignore
       (Lui_app.send app
-         (Demo_app.Badge (!(renderer_cell)).Lui_host.name));
+         (Terminal_app.Badge (!(renderer_cell)).Lui_host.name));
   s
 
 (* ---------- event routing ---------- *)
@@ -869,7 +857,35 @@ let handle_sdl_event e =
     (match target, input_of_event e with
      | Some s, Some input ->
        Ui.tick_scrollbars s.ui ~now_ms:(surface_time_s s *. 1000.);
-       apply_actions s (Multi.dispatch s input)
+       apply_actions s (Multi.dispatch s input);
+       (* Terminal input: typed text and special keys go to the PTY.
+           Letters/printables arrive as Text_input; named keys map to
+           their terminal byte sequences in the app's Key action. *)
+       (match input with
+        | Input.Text_input text ->
+          ignore (Lui_app.send s.driver.app (Terminal_app.Typed text))
+        | Input.Key_down (key, mods, _repeat) ->
+          let name = match key with
+            | Input.Return -> "return"
+            | Input.Escape -> "escape"
+            | Input.Backspace -> "backspace"
+            | Input.Delete -> "delete"
+            | Input.Tab -> "tab"
+            | Input.Space -> " "
+            | Input.Arrow_left -> "left"
+            | Input.Arrow_right -> "right"
+            | Input.Arrow_up -> "up"
+            | Input.Arrow_down -> "down"
+            | Input.Home -> "home"
+            | Input.End -> "end"
+            | Input.Page_up -> "pageup"
+            | Input.Page_down -> "pagedown"
+            | Input.Other _ -> ""
+          in
+          if name <> "" then
+            ignore (Lui_app.send s.driver.app
+                      (Terminal_app.Key (name, mods.Input.ctrl)))
+        | _ -> ())
      | _ -> ())
 
 let drain_events e =
@@ -930,10 +946,10 @@ let setup_shell () =
               (Multi.find_focused windows)
           in
           match id with
-          | 1 -> post (Demo_app.Open Demo_app.P_toast)
-          | 2 -> post Demo_app.Req_notify
-          | 3 -> post Demo_app.Req_clipboard
-          | 4 -> post Demo_app.Req_a11y
+          | 1 -> post (Terminal_app.Open Terminal_app.P_toast)
+          | 2 -> post Terminal_app.Req_notify
+          | 3 -> post Terminal_app.Req_clipboard
+          | 4 -> post Terminal_app.Req_a11y
           | 9 -> Sdl.push_quit_event ()
           | _ -> ()))
 
@@ -995,6 +1011,12 @@ let () =
   while continue () do
     let t0 = perf_s () in
     drain_events e;
+    (* Terminal pump: drain the shell's output into the ghostty model,
+       then nudge the app so reactive rows re-render. *)
+    let pumped = Terminal_app.pump_global () in
+    if pumped > 0 then
+      Multi.iter windows (fun s ->
+        ignore (Lui_app.send s.driver.app (Terminal_app.Pumped pumped)));
     (* Synthetic drop injection fires once rects exist (iteration 1
        populated them): the pointer is moved onto the well first,
        matching where a real SDL drop would land. Multi-window runs
