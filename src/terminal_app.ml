@@ -525,7 +525,7 @@ let pane_view send pane_id focused =
       let cells = Mlterm.row rt.term y in
       row_view cells cell_h_px (if y = cy && focused then cx else -1))
     in
-    column ~grow:1. ~background:default_bg
+    column ~grow:1. ~background:(if focused then default_bg else "#161722")
       ~on_pointer_down:(fun _ -> ignore (send (Focus_pane pane_id)))
       rows
 
