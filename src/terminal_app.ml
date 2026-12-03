@@ -58,6 +58,7 @@ type node =
 type tab = {
   tab_id : int;
   mutable title : string;
+  mutable custom_title : string;   (* user rename; takes precedence when non-empty *)
   root : node;
   focus : int;                           (* focused pane id *)
   mutable activity : bool;               (* output arrived while unfocused *)
@@ -70,6 +71,7 @@ type model = {
   version : int;
   palette_open : bool;
   palette_query : string;
+  palette_rename : bool;
   (* driver-compat surface *)
   req_notify : int;
   req_clipboard : int;
@@ -129,12 +131,13 @@ let first_pane = function
 let initial =
   let root = Leaf 1 in
   ignore (spawn_pane 1 100 30);
-  { tabs = [ { tab_id = 1; title = "shell"; root; focus = 1; activity = false } ];
+  { tabs = [ { tab_id = 1; title = "shell"; custom_title = ""; root; focus = 1; activity = false } ];
     active = 0;
     next_id = 2;
     version = 0;
     palette_open = false;
     palette_query = "";
+    palette_rename = false;
     req_notify = 0; req_clipboard = 0; req_a11y = 0;
     items = []; badge = "" }
 
@@ -256,7 +259,7 @@ let close_active_tab m =
     (* no tabs left: spawn a fresh one so the window is never empty *)
     let id = m.next_id in
     ignore (spawn_pane id 100 30);
-    { m with tabs = [ { tab_id = id; title = "shell"; root = Leaf id; focus = id; activity = false } ];
+    { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; activity = false } ];
              active = 0; next_id = id + 1; version = m.version + 1 }
   | _ ->
     { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
@@ -264,7 +267,7 @@ let close_active_tab m =
 let new_tab m =
   let id = m.next_id in
   ignore (spawn_pane id 100 30);
-  let t = { tab_id = id; title = "shell"; root = Leaf id; focus = id; activity = false } in
+  let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; activity = false } in
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            next_id = id + 1; version = m.version + 1 }
 
@@ -281,6 +284,7 @@ let commands : cmd list = [
   { cmd_name = "Split Up"; cmd_hint = "cmd-alt-up"; cmd_tag = "splitup" };
   { cmd_name = "Move Tab Left"; cmd_hint = "ctrl-shift-left"; cmd_tag = "movetableft" };
   { cmd_name = "Move Tab Right"; cmd_hint = "ctrl-shift-right"; cmd_tag = "movetabright" };
+  { cmd_name = "Rename Tab"; cmd_hint = "type a name"; cmd_tag = "renametab" };
   { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
   { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
   { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
@@ -361,16 +365,26 @@ let rec update_inner model action =
       | _ -> model
     end else if model.palette_open then begin
       match name with
-      | "escape" -> { model with palette_open = false; palette_query = ""; version = model.version + 1 }
+      | "escape" -> { model with palette_open = false; palette_query = ""; palette_rename = false; version = model.version + 1 }
       | "backspace" ->
         let q = model.palette_query in
         let q = if String.length q > 0 then String.sub q 0 (String.length q - 1) else q in
         { model with palette_query = q; version = model.version + 1 }
       | "return" ->
+        if model.palette_rename then begin
+          let q = model.palette_query in
+          let tabs = List.mapi (fun i (x : tab) -> if i = model.active then (x.custom_title <- q; x) else x) model.tabs in
+          { model with tabs; palette_open = false; palette_query = ""; palette_rename = false; version = model.version + 1 }
+        end else begin
         let matches = List.filter (fun c -> fuzzy_match model.palette_query c.cmd_name) commands in
         (match matches with
-         | c :: _ -> update_inner { model with palette_open = false; palette_query = ""; version = model.version + 1 } (cmd_action c.cmd_tag)
+         | c :: _ ->
+           if c.cmd_tag = "renametab" then
+             { model with palette_query = ""; palette_rename = true; version = model.version + 1 }
+           else
+             update_inner { model with palette_open = false; palette_query = ""; version = model.version + 1 } (cmd_action c.cmd_tag)
          | [] -> { model with palette_open = false; palette_query = ""; version = model.version + 1 })
+        end
       | _ -> model
     end else begin
       let bytes =
@@ -831,6 +845,7 @@ let strip_view m send : t =
   let tabs = List.mapi (fun i (t : tab) ->
     let cur = i = m.active in
     let label =
+      if t.custom_title <> "" then t.custom_title else
       match Hashtbl.find_opt registry t.focus with
       | Some rt when rt.title <> "" -> rt.title
       | Some rt ->
