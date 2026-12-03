@@ -3,4 +3,4 @@
  (modules mlterm mlpty)
  (foreign_stubs
   (language c)
-  (names mlterm_stubs mlpty_stubs)))
+  (names mlterm_stubs mlpty_stubs mlsel_stubs)))

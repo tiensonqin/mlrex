@@ -44,3 +44,25 @@ let row t y =
     (row_raw t y)
 
 module Pty = Mlpty
+
+
+(* ---- selection ---- *)
+external grid_ref_raw : t -> x:int -> y:int -> bytes = "mlterm_grid_ref"
+external gesture_create : unit -> nativeint = "mlsel_gesture_create"
+external press_raw : nativeint -> t -> bytes -> float -> float -> int64 -> bytes = "mlsel_press_bytecode" "mlsel_press"
+external drag_raw : nativeint -> t -> bytes -> float -> float -> int -> int -> int -> int -> bytes = "mlsel_drag_bytecode" "mlsel_drag"
+external release_raw : nativeint -> t -> bytes -> bytes = "mlsel_release"
+external format_selection : t -> string = "mlsel_format"
+
+(* decode a selection blob: (startx,starty,endx,endy) option — none when empty *)
+let decode_selection (b : bytes) : (int * int * int * int) option =
+  if Bytes.length b < 64 then None
+  else
+    let u16 off = Bytes.get_uint16_le b off in
+    let sz = Bytes.get_int64_le b 0 in
+    if sz = 0L then None
+    else
+      (* start GridRef at 8: x@+16 y@+18; end at 32: x@+16 y@+18 *)
+      let sx = u16 (8 + 16) and sy = u16 (8 + 18) in
+      let ex = u16 (32 + 16) and ey = u16 (32 + 18) in
+      Some (sx, sy, ex, ey)
