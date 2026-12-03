@@ -152,8 +152,6 @@ let use_cpu = ref false
 let prefer_metal = ref false
 let frames_target : int option ref = ref None
 let iter_no = ref 0
-let selftest_t0 = ref (-1.)
-let selftest_phase = ref 0
 (* Model actions the macOS shell layer queues out-of-band (menu-bar
    icon menu): the event drain sends them into the focused window's
    app on the next frame, same as pointer input. *)
@@ -1022,17 +1020,6 @@ let () =
     if pumped > 0 then
       Multi.iter windows (fun s ->
         ignore (Lui_app.send s.driver.app (Terminal_app.Pumped pumped)));
-    (* selftest: type a command into the shell at +2s, enter at +3s *)
-    if !selftest_t0 < 0. then selftest_t0 := t0;
-    if t0 -. !selftest_t0 > 2. && !selftest_phase = 0 then
-      selftest_phase := 1;
-      Multi.iter windows (fun s ->
-        List.iter (fun ch ->
-          ignore (Lui_app.send s.driver.app (Terminal_app.Typed (String.make 1 ch))))
-          ['e'; 'c'; 'h'; 'o'; ' '; 's'; 'e'; 'l'; 'f'; 't'; 'e'; 's'; 't'; '-'; 'o'; 'k']);
-    if !iter_no = 40 then
-      Multi.iter windows (fun s ->
-        ignore (Lui_app.send s.driver.app (Terminal_app.Key ("return", false))));
     (* Synthetic drop injection fires once rects exist (iteration 1
        populated them): the pointer is moved onto the well first,
        matching where a real SDL drop would land. Multi-window runs

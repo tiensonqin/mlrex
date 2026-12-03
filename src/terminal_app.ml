@@ -79,11 +79,9 @@ let update model action =
   match action with
   | Pumped n -> Printf.eprintf "[probe] Pumped %d\n%!" n; if n > 0 then { model with version = model.version + 1 } else model
   | Typed s ->
-    Printf.eprintf "[probe] Typed %S\n%!" s;
     if model.pane.alive then ignore (Mlterm.Pty.write model.pane.fd (Bytes.of_string s));
     model
   | Key (name, ctrl) ->
-    Printf.eprintf "[probe] Key %s ctrl=%b\n%!" name ctrl;
     if model.pane.alive then begin
       let bytes =
         match name, ctrl with
@@ -109,8 +107,7 @@ let update model action =
       in
       match bytes with
       | Some b ->
-        let n = Mlterm.Pty.write model.pane.fd (Bytes.of_string b) in
-        Printf.eprintf "[probe] key-write %S -> %d\n%!" b n
+        ignore (Mlterm.Pty.write model.pane.fd (Bytes.of_string b))
       | None -> ()
     end;
     model
@@ -162,8 +159,9 @@ let color_of tag v fallback =
 let default_fg = "#d0d0d0"
 let default_bg = "#1a1b26"
 
-(* Group a row's cells into same-styled runs. *)
-let runs_of_row cells =
+(* Group a row's cells into same-styled runs. [cursor_x] inverts that
+   cell's colors: the block cursor. *)
+let runs_of_row ?(cursor_x = -1) cells =
   let runs = ref [] in
   let cur_text = Buffer.create 64 in
   let cur_key = ref "" in
@@ -173,25 +171,29 @@ let runs_of_row cells =
       Buffer.clear cur_text
     end
   in
-  Array.iter (fun (c : Mlterm.cell) ->
+  Array.iteri (fun x (c : Mlterm.cell) ->
     let fg = color_of c.fg_tag c.fg default_fg in
     let bg = color_of c.bg_tag c.bg default_bg in
-    let key = Printf.sprintf "%s|%s|%d" fg bg c.attrs in
+    let fg, bg, inv =
+      if x = cursor_x then bg, fg, true else fg, bg, false in
+    let key = Printf.sprintf "%s|%s|%d|%b" fg bg c.attrs inv in
     if key <> !cur_key then begin flush (); cur_key := key end;
     Buffer.add_string cur_text c.text
   ) cells;
   flush ();
   List.rev !runs
 
-let row_view cells y cell_h =
-  let runs = runs_of_row cells in
-  row ~height:cell_h ~background:(if y mod 2 = 0 then "#222333" else "#2a2b3d")
+let row_view cells _y cell_h cursor_x =
+  let runs = runs_of_row ~cursor_x cells in
+  row ~height:cell_h
     (List.map (fun (key, txt) ->
-       let fg = match String.split_on_char '|' key with
-         | fg :: _ -> fg
-         | [] -> default_fg
+       let fg, bg = match String.split_on_char '|' key with
+         | fg :: bg :: _ -> fg, bg
+         | fg :: _ -> fg, default_bg
+         | [] -> default_fg, default_bg
        in
-       text ~value:txt ~foreground:fg ~font_size:"13" [])
+       text ~value:txt ~foreground:fg ~background:bg
+         ~font_family:"Menlo" ~font_size:"13" ~white_space:`pre_wrap [])
        runs)
 
 let view _ctx model_s send : t =
@@ -199,17 +201,12 @@ let view _ctx model_s send : t =
   column ~grow:1. ~background:default_bg
     [ reactive
         (fun m ->
-           Printf.eprintf "[probe] view eval version=%d\n%!" m.version;
+           let cx, cy = Mlterm.cursor m.pane.term in
            let rows = List.init m.rows (fun y ->
              let cells = Mlterm.row m.pane.term y in
-             row_view cells y m.cell_h)
+             row_view cells y m.cell_h (if y = cy then cx else -1))
            in
-           (* static probe rows on top: if these render, framework is fine *)
-           let probe_rows = List.init 5 (fun y ->
-             row ~height:17 ~background:"#403020"
-               [ text ~value:(Printf.sprintf "STATIC-ROW-%d" y) ~foreground:"#ffcc00" ~font_size:"13" [] ])
-           in
-           column ~grow:1. (probe_rows @ rows))
+           column ~grow:1. rows)
         model_s ]
 
 (* [pump_global] is what the window driver calls once per frame: drains
@@ -223,7 +220,6 @@ let pump_global () =
     else begin
       let data = Mlterm.Pty.read p.fd 65536 in
       if String.length data > 0 then begin
-        Printf.eprintf "[probe] pump-bytes %S\n%!" (String.sub data 0 (min 60 (String.length data)));
         Mlterm.write p.term (Bytes.of_string data);
         String.length data
       end else begin
