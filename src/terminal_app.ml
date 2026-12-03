@@ -38,9 +38,15 @@ let kill_pane id =
 
 (* ---------- pure model ---------- *)
 
+type anim = {
+  mutable cur : float;     (* current ratio, spring-integrated per frame *)
+  mutable target : float;
+  mutable vel : float;
+}
+
 type node =
   | Leaf of int                          (* pane id *)
-  | Split of bool * float * node * node  (* horizontal?, ratio, first, second *)
+  | Split of bool * anim * node * node   (* horizontal?, ratio anim, first, second *)
 
 type tab = {
   tab_id : int;
@@ -75,6 +81,7 @@ type action =
   | Split_right | Split_down
   | Close_pane
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
+  | Focus_pane of int
   | Dead
   | Dropped of string
   | Badge of string
@@ -116,7 +123,7 @@ let map_leaf target f node =
   let rec go = function
     | Leaf id when id = target -> f ()
     | Leaf id -> Leaf id
-    | Split (h, r, a, b) -> Split (h, r, go a, go b)
+    | Split (h, r, a, b) -> Split (h, r, go a, go b)  (* anim is shared mutable state *)
   in
   go node
 
@@ -150,7 +157,7 @@ let split_at_focus horizontal m =
   ignore (spawn_pane id 80 24);
   let root =
     map_leaf t.focus
-      (fun () -> Split (horizontal, 0.5, Leaf t.focus, Leaf id))
+      (fun () -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0 }, Leaf t.focus, Leaf id))
       t.root
   in
   let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id } else x) m.tabs in
@@ -265,6 +272,12 @@ let update_inner model action =
     if pane_count t.root <= 1 then close_active_tab model
     else close_focused_pane model
   | Focus_dir _ -> model   (* TODO: tree navigation *)
+  | Focus_pane id ->
+    let t = active_tab model in
+    if t.focus <> id then begin
+      let tabs = List.mapi (fun i x -> if i = model.active then { x with focus = id } else x) model.tabs in
+      { model with tabs; version = model.version + 1 }
+    end else model
   | Dead -> model
   | Dropped _ -> model
   | Badge badge -> { model with badge }
@@ -290,7 +303,8 @@ let compute_rects node =
   Hashtbl.reset pane_rects;
   let rec go x y w h = function
     | Leaf id -> Hashtbl.replace pane_rects id (w, h)
-    | Split (horizontal, ratio, a, b) ->
+    | Split (horizontal, anim, a, b) ->
+      let ratio = anim.cur in
       if horizontal then begin
         let w1 = int_of_float (float_of_int w *. ratio) in
         go x y w1 h a;
@@ -319,7 +333,45 @@ let sync_sizes () =
 
 let latest_model : model option ref = ref None
 
+(* critically-damped-ish spring: response ~0.28s, damping 0.8 — the
+   mlrex motion signature. Stepped at the frame rate the driver already
+   runs at. *)
+let spring_tick dt anim =
+  if anim.cur <> anim.target || anim.vel <> 0.0 then begin
+    let stiffness = 180.0 and damping = 22.0 in
+    let accel = stiffness *. (anim.target -. anim.cur) -. damping *. anim.vel in
+    anim.vel <- anim.vel +. accel *. dt;
+    anim.cur <- anim.cur +. anim.vel *. dt;
+    if Float.abs (anim.target -. anim.cur) < 0.001 && Float.abs anim.vel < 0.01 then begin
+      anim.cur <- anim.target;
+      anim.vel <- 0.0
+    end;
+    true   (* still or was animating: caller must redraw *)
+  end else false
+
+let tick_node_animations dt node =
+  let dirty = ref false in
+  let rec go = function
+    | Leaf _ -> ()
+    | Split (_, anim, a, b) ->
+      if spring_tick dt anim then dirty := true;
+      go a; go b
+  in
+  go node;
+  !dirty
+
+let last_frame_time = ref 0.0
+
 let pump_global () =
+  let now = Unix.gettimeofday () in
+  let dt = if !last_frame_time = 0.0 then 0.016 else Float.min 0.05 (now -. !last_frame_time) in
+  last_frame_time := now;
+  let animating =
+    match !latest_model with
+    | Some m ->
+      List.fold_left (fun acc (t : tab) -> tick_node_animations dt t.root || acc) false m.tabs
+    | None -> false
+  in
   (match !latest_model with
    | Some m ->
      let t = active_tab m in
@@ -336,7 +388,7 @@ let pump_global () =
       end else if Mlterm.Pty.child_status rt.pid <> 0 then
         rt.alive <- false
     end) registry;
-  !total
+  if animating && !total = 0 then 1 else !total
 
 
 (* ---------- rendering ---------- *)
@@ -400,7 +452,7 @@ let row_view cells cell_h cursor_x =
          ~font_family:"Menlo" ~font_size:"13" ~white_space:`pre_wrap [])
        runs)
 
-let pane_view pane_id focused =
+let pane_view send pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
   | Some rt ->
@@ -410,24 +462,27 @@ let pane_view pane_id focused =
       let cells = Mlterm.row rt.term y in
       row_view cells cell_h_px (if y = cy && focused then cx else -1))
     in
-    column ~grow:1. ~background:default_bg rows
+    column ~grow:1. ~background:default_bg
+      ~on_pointer_down:(fun _ -> ignore (send (Focus_pane pane_id)))
+      rows
 
 (* The split tree lays out recursively: each split is a row or column
    dividing space by ratio, with a 1px divider between. *)
-let rec node_view focus_id = function
-  | Leaf id -> pane_view id (id = focus_id)
-  | Split (horizontal, ratio, a, b) ->
-    let va = node_view focus_id a and vb = node_view focus_id b in
+let rec node_view send focus_id = function
+  | Leaf id -> pane_view send id (id = focus_id)
+  | Split (horizontal, anim, a, b) ->
+    let va = node_view send focus_id a and vb = node_view send focus_id b in
     let divider =
       if horizontal then column ~width:1 ~background:"#3a3b4d" []
       else row ~height:1 ~background:"#3a3b4d" []
     in
+    let r = Float.max 0.02 (Float.min 0.98 anim.cur) in
     if horizontal then
       row ~grow:1.
-        [ column ~grow:ratio [ va ]; divider; column ~grow:(1.0 -. ratio) [ vb ] ]
+        [ column ~grow:r [ va ]; divider; column ~grow:(1.0 -. r) [ vb ] ]
     else
       column ~grow:1.
-        [ row ~grow:ratio [ va ]; divider; row ~grow:(1.0 -. ratio) [ vb ] ]
+        [ row ~grow:r [ va ]; divider; row ~grow:(1.0 -. r) [ vb ] ]
 
 (* Tab strip: a row of tab buttons. *)
 let strip_view m send =
@@ -463,7 +518,7 @@ let view _ctx model_s send : t =
            let t = active_tab m in
            column ~grow:1.
              [ strip_view m send;
-               node_view t.focus t.root ])
+               node_view send t.focus t.root ])
         model_s ]
 
 let update model action =
