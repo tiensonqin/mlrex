@@ -95,6 +95,7 @@ type action =
   | Move_tab of int
   | Close_pane
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
+  | Balance
   | Focus_pane of int
   | Collapse_now of int
   | Undo_close
@@ -285,6 +286,11 @@ let commands : cmd list = [
   { cmd_name = "Move Tab Left"; cmd_hint = "ctrl-shift-left"; cmd_tag = "movetableft" };
   { cmd_name = "Move Tab Right"; cmd_hint = "ctrl-shift-right"; cmd_tag = "movetabright" };
   { cmd_name = "Rename Tab"; cmd_hint = "type a name"; cmd_tag = "renametab" };
+  { cmd_name = "Focus Pane Left"; cmd_hint = "cmd-ctrl-left"; cmd_tag = "focusleft" };
+  { cmd_name = "Focus Pane Right"; cmd_hint = "cmd-ctrl-right"; cmd_tag = "focusright" };
+  { cmd_name = "Focus Pane Up"; cmd_hint = "cmd-ctrl-up"; cmd_tag = "focusup" };
+  { cmd_name = "Focus Pane Down"; cmd_hint = "cmd-ctrl-down"; cmd_tag = "focusdown" };
+  { cmd_name = "Balance Panes"; cmd_hint = "equalize splits"; cmd_tag = "balance" };
   { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
   { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
   { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
@@ -304,6 +310,11 @@ let cmd_action = function
   | "undo" -> Undo_close
   | "nexttab" -> Next_tab
   | "prevtab" -> Prev_tab
+  | "focusleft" -> Focus_dir "left"
+  | "focusright" -> Focus_dir "right"
+  | "focusup" -> Focus_dir "up"
+  | "focusdown" -> Focus_dir "down"
+  | "balance" -> Balance
   | _ -> Dead
 
 (* subsequence fuzzy match, case-insensitive *)
@@ -358,6 +369,10 @@ let rec update_inner model action =
       | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
       | "left" when mods.ctrl && mods.shift -> update_inner model (Move_tab (-1))
       | "right" when mods.ctrl && mods.shift -> update_inner model (Move_tab 1)
+      | "left" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "left")
+      | "right" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "right")
+      | "up" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "up")
+      | "down" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "down")
       | "left" when mods.alt -> split_at_focus ~before:true true model
       | "right" when mods.alt -> split_at_focus true model
       | "up" when mods.alt -> split_at_focus ~before:true false model
@@ -521,7 +536,40 @@ let rec update_inner model action =
        let root = insert_at path horizontal (Leaf id) tx.root in
        let tabs = List.mapi (fun i x -> if i = idx then { x with root; focus = id } else x) model.tabs in
        { model with tabs; active = idx; next_id = id + 1; version = model.version + 1 })
-  | Focus_dir _ -> model   (* TODO: tree navigation *)
+  | Balance ->
+    let rec reset = function
+      | Leaf _ -> ()
+      | Split (_, anim, a, b) -> anim.target <- 0.5; anim.closing_pane <- 0; reset a; reset b
+    in
+    reset (active_tab model).root;
+    { model with version = model.version + 1 }
+  | Focus_dir dir ->
+    let t = active_tab model in
+    (match Hashtbl.find_opt pane_rects t.focus with
+     | None -> model
+     | Some (fx, fy, fw, fh) ->
+       let cx = fx + fw / 2 and cy = fy + fh / 2 in
+       let best = ref None in
+       Hashtbl.iter (fun id (x, y, w, h) ->
+         if id <> t.focus then begin
+           let ox = x + w / 2 and oy = y + h / 2 in
+           let dx = ox - cx and dy = oy - cy in
+           let ok = match dir with
+             | "left" -> dx < 0 | "right" -> dx > 0
+             | "up" -> dy < 0 | _ -> dy > 0 in
+           if ok then begin
+             (* weighted: orthogonal distance penalized 3x *)
+             let dist = (match dir with
+               | "left" | "right" -> abs dx + 3 * abs dy
+               | _ -> abs dy + 3 * abs dx) in
+             (match !best with
+              | Some (_, bd) when bd <= dist -> ()
+              | _ -> best := Some (id, dist))
+           end
+         end) pane_rects;
+       (match !best with
+        | None -> model
+        | Some (id, _) -> update_inner model (Focus_pane id)))
   | Focus_pane id ->
     let t = active_tab model in
     if t.focus <> id then begin
