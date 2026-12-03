@@ -811,6 +811,10 @@ let rec node_view send focus_id = function
 
 let strip_drag : (float * float * float * float) option ref = ref None
 
+(* tab drag-reorder: press records the origin; crossing a neighbor's
+   midpoint live-swaps the tabs (spring FLIP is a lui#523 follow-up) *)
+let tab_drag : (int * float) option ref = ref None  (* tab index, last x *)
+
 (* Tab strip: a row of tab buttons. *)
 let strip_view m send : t =
   let tabs = List.mapi (fun i (t : tab) ->
@@ -831,7 +835,22 @@ let strip_view m send : t =
     [ row ~cross:`center ~width:148 ~height:26
         ~background:(if cur then "#2e3252" else "#00000000")
         ~corner_radius:7 ~margin_horizontal:2
-        ~on_pointer_down:(fun _ -> ignore (send (Select_tab i)))
+        ~on_pointer_down:(fun d ->
+          tab_drag := Some (i, d.x);
+          ignore (send (Select_tab i)))
+        ~on_pointer_move:(fun d ->
+          (match !tab_drag with
+           | Some (di, x0) when di = i ->
+             (* crossing half a pill-width (76px) from the press origin
+                swaps once in that direction, then rebases *)
+             let delta = d.x -. x0 in
+             let move = if delta > 76.0 then 1 else if delta < -76.0 then -1 else 0 in
+             if move <> 0 then begin
+               tab_drag := Some (i + move, x0 +. (float move *. 152.));
+               ignore (send (Move_tab move))
+             end
+           | _ -> ()))
+        ~on_pointer_up:(fun _ -> tab_drag := None)
         [ text ~value:(if t.activity then "● " else "")
             ~foreground:"#5c9dff" ~font_size:"9" ~white_space:`nowrap [];
           text ~value:label
