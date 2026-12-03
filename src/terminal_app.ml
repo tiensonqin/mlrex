@@ -45,6 +45,7 @@ type anim = {
   mutable target : float;
   mutable vel : float;
   mutable closing_pane : int;   (* pane id being animated closed, 0 = none *)
+  mutable px_extent : int;      (* this split's pixel width/height along its axis *)
 }
 
 type node =
@@ -172,7 +173,7 @@ let split_at_focus horizontal m =
   ignore (spawn_pane id 80 24);
   let root =
     map_leaf t.focus
-      (fun () -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0 }, Leaf t.focus, Leaf id))
+      (fun () -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, Leaf t.focus, Leaf id))
       t.root
   in
   let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id } else x) m.tabs in
@@ -339,6 +340,7 @@ let compute_rects node =
     | Leaf id -> Hashtbl.replace pane_rects id (w, h)
     | Split (horizontal, anim, a, b) ->
       let ratio = anim.cur in
+      anim.px_extent <- (if horizontal then w else h);
       if horizontal then begin
         let w1 = int_of_float (float_of_int w *. ratio) in
         go x y w1 h a;
@@ -366,6 +368,9 @@ let sync_sizes () =
 (* ---------- per-frame pump ---------- *)
 
 let latest_model : model option ref = ref None
+
+(* active divider drag: the split's anim, axis, grab position and ratio *)
+let drag_state : (anim * bool * float * float) option ref = ref None
 
 let pending_collapse : int option ref = ref None
 
@@ -535,9 +540,36 @@ let rec node_view send focus_id = function
   | Leaf id -> pane_view send id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
     let va = node_view send focus_id a and vb = node_view send focus_id b in
+    let start_drag (d : pointer_detail) =
+      drag_state := Some (anim, horizontal, (if horizontal then d.x else d.y), anim.cur)
+    in
+    let move_drag (d : pointer_detail) =
+      match !drag_state with
+      | Some (a, horiz, start_pos, start_ratio) when a == anim && horiz = horizontal ->
+        if anim.px_extent > 0 then begin
+          let pos = if horizontal then d.x else d.y in
+          let delta = (pos -. start_pos) /. float_of_int anim.px_extent in
+          let r = Float.max 0.1 (Float.min 0.9 (start_ratio +. delta)) in
+          (* drag is direct manipulation: the spring follows instantly *)
+          anim.cur <- r;
+          anim.target <- r;
+          anim.vel <- 0.0;
+          ignore (send (Pumped 1))
+        end
+      | _ -> ()
+    in
+    let end_drag (_ : pointer_detail) =
+      drag_state := None
+    in
     let divider =
-      if horizontal then column ~width:1 ~background:"#3a3b4d" []
-      else row ~height:1 ~background:"#3a3b4d" []
+      if horizontal then
+        (* a row works as a vertical divider rect: empty container, and
+           unlike column it exposes on_pointer_move *)
+        row ~width:5 ~background:"#3a3b4d"
+          ~on_pointer_down:start_drag ~on_pointer_move:move_drag ~on_pointer_up:end_drag []
+      else
+        row ~height:5 ~background:"#3a3b4d"
+          ~on_pointer_down:start_drag ~on_pointer_move:move_drag ~on_pointer_up:end_drag []
     in
     let r = Float.max 0.02 (Float.min 0.98 anim.cur) in
     if horizontal then
