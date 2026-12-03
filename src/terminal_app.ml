@@ -190,14 +190,15 @@ let row_view cells _y cell_h =
 
 let view _ctx model_s send : t =
   let _ = send in
-  reactive
-    (fun m ->
-       let rows = List.init m.rows (fun y ->
-         let cells = Mlterm.row m.pane.term y in
-         row_view cells y m.cell_h)
-       in
-       column ~grow:1. ~background:default_bg rows)
-    model_s
+  column ~grow:1. ~background:default_bg
+    [ reactive
+        (fun m ->
+           let rows = List.init m.rows (fun y ->
+             let cells = Mlterm.row m.pane.term y in
+             row_view cells y m.cell_h)
+           in
+           column ~grow:1. rows)
+        model_s ]
 
 (* [pump_global] is what the window driver calls once per frame: drains
    every live pane's PTY into its terminal model. Returns total bytes so

@@ -9,3 +9,9 @@
  (modules test_pty)
  (libraries mlterm str unix)
  (link_flags -ccopt -L../../lib -cclib -lghostty-vt))
+
+(executable
+ (name test_rows)
+ (modules test_rows)
+ (libraries mlterm unix)
+ (link_flags -ccopt -L../../lib -cclib -lghostty-vt))
