@@ -91,6 +91,7 @@ type action =
   | Focus_pane of int
   | Collapse_now of int
   | Undo_close
+  | Close_tab_at of int
   | Dead
   | Dropped of string
   | Badge of string
@@ -312,6 +313,19 @@ let rec update_inner model action =
     end
   | New_tab -> new_tab model
   | Close_tab -> close_active_tab model
+  | Close_tab_at i ->
+    if i = model.active then close_active_tab model
+    else if i >= 0 && i < List.length model.tabs then
+      let t = List.nth model.tabs i in
+      let rec kill_all = function
+        | Leaf id -> kill_pane id
+        | Split (_, _, a, b) -> kill_all a; kill_all b
+      in
+      kill_all t.root;
+      let tabs = List.filteri (fun j _ -> j <> i) model.tabs in
+      let active = if model.active > i then model.active - 1 else model.active in
+      { model with tabs; active; version = model.version + 1 }
+    else model
   | Select_tab i ->
     if i >= 0 && i < List.length model.tabs then { model with active = i; version = model.version + 1 }
     else model
@@ -670,7 +684,7 @@ let rec node_view send focus_id = function
         [ row ~grow:r [ va ]; divider; row ~grow:(1.0 -. r) [ vb ] ]
 
 (* Tab strip: a row of tab buttons. *)
-let strip_view m send =
+let strip_view m send : t =
   let tabs = List.mapi (fun i (t : tab) ->
     let cur = i = m.active in
     let label =
@@ -681,30 +695,29 @@ let strip_view m send =
       in
       pane_title
     in
-    let close_btn =
-      if List.length m.tabs > 1 then
-        [ text ~value:"×" ~foreground:(if cur then "#8a8da3" else "#4a4d63")
-            ~font_size:"13" ~padding_horizontal:4
-            ~on_press:(fun () -> ignore (send Close_tab)) [] ]
-      else []
-    in
-    [ row ~cross:`center
-        ~background:(if cur then "#32355c" else "#00000000")
-        ~corner_radius:6 ~padding_horizontal:4 ~margin:2
-        ([ text ~value:label
-             ~foreground:(if cur then "#e4e6ee" else "#6a6d84")
-             ~font_size:"12" ~padding_horizontal:6 ~padding_vertical:3 ~white_space:`nowrap
-             ~on_press:(fun () -> ignore (send (Select_tab i))) [] ]
-         @ close_btn) ])
+    (* Rex-style pill: fixed width, truncate, close always visible but dim *)
+    [ row ~cross:`center ~width:148 ~height:26
+        ~background:(if cur then "#2e3252" else "#00000000")
+        ~corner_radius:7 ~margin_horizontal:2
+        ~on_pointer_down:(fun _ -> ignore (send (Select_tab i)))
+        [ text ~value:label
+            ~foreground:(if cur then "#e8eaf2" else "#6a6d84")
+            ~font_size:"12" ~padding_horizontal:9 ~white_space:`nowrap
+            ~text_alignment:`center
+            ~truncate:true ~grow:1. [];
+          text ~value:"×" ~foreground:(if cur then "#9a9db8" else "#464963")
+            ~font_size:"13" ~padding_horizontal:7
+            ~on_press:(fun () -> ignore (send (Close_tab_at i))) [] ] ])
     m.tabs
   in
   let tabs = List.flatten tabs in
   let new_btn =
-    text ~value:"+" ~foreground:"#6a6d84" ~font_size:"14"
-      ~padding_horizontal:8 ~padding_vertical:2 ~white_space:`nowrap
+    text ~value:"+" ~foreground:"#6a6d84" ~font_size:"15"
+      ~padding_horizontal:9 ~padding_vertical:2 ~white_space:`nowrap
       ~on_press:(fun () -> ignore (send New_tab)) []
   in
-  row ~height:30 ~cross:`center ~padding_horizontal:6 ([ row ~width:66 [] ] @ tabs @ [ new_btn ])
+  row ~height:34 ~cross:`center ~padding_horizontal:4
+    ([ row ~width:70 [] ] @ tabs @ [ new_btn ])
 
 let view _ctx model_s send : t =
   column ~grow:1. ~background:"linear-gradient(165deg, #20243f, #0b0c16)"

@@ -926,7 +926,7 @@ let () =
 
 let setup_shell () =
   Lui_shell.set_app_name "lui_window";
-  ignore (Lui_shell.set_window_title "mlrex");
+  ignore (Lui_shell.set_window_title "");
   let item = Lui_shell.status_item_create ~tag:1 () in
   Lui_shell.status_item_set_title item "LUI";
   let spec label id =
