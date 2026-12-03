@@ -21,6 +21,31 @@ type pane_rt = {
 
 let registry : (int, pane_rt) Hashtbl.t = Hashtbl.create 8
 
+
+(* shell integration: write an embedded zshrc once per run; spawn_pane
+   exports MLREX_ZDOTDIR so child shells pick it up *)
+let esc = String.make 1 (Char.chr 27)
+let zshrc_content =
+  String.concat ""
+    [ "# mlrex shell integration\n"
+    ; "[ -f \"$HOME/.zshrc\" ] && source \"$HOME/.zshrc\"\n"
+    ; "mlrex_precmd() { printf '"
+    ; esc
+    ; "]7;file://%s%s"
+    ; esc
+    ; "\\a' \"${HOST%%.*}\" \"$PWD\" }\n"
+    ; "precmd_functions+=(mlrex_precmd)\n" ]
+let ensure_shell_integration () =
+  let dir = Filename.concat (Filename.get_temp_dir_name ()) "mlrex-zdotdir" in
+  (try if not (Sys.file_exists dir) then Unix.mkdir dir 0o700 with _ -> ());
+  let rc = Filename.concat dir ".zshrc" in
+  let need = try (let ic = open_in rc in let c = really_input_string ic (in_channel_length ic) in close_in ic; c <> zshrc_content) with _ -> true in
+  if need then begin
+    let oc = open_out rc in output_string oc zshrc_content; close_out oc
+  end;
+  Unix.putenv "MLREX_ZDOTDIR" dir
+let () = ensure_shell_integration ()
+
 let spawn_pane id cols rows =
   let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
   let fd, pid = Mlterm.Pty.spawn ~shell ~cols ~rows in

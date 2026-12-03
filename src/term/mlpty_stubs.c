@@ -34,6 +34,11 @@ CAMLprim value mlpty_spawn(value shell, value cols, value rows) {
     if (!sh || !*sh) sh = "/bin/zsh";
     setenv("TERM", "xterm-256color", 1);
     setenv("COLORTERM", "truecolor", 1);
+    /* shell integration: for zsh, point ZDOTDIR at an integration dir
+       prepared by the parent (env MLREX_ZDOTDIR) so OSC7 cwd reporting
+       and prompt hooks are active without touching the user's config */
+    const char *zdot = getenv("MLREX_ZDOTDIR");
+    if (zdot && *zdot && strstr(sh, "zsh")) setenv("ZDOTDIR", zdot, 1);
     /* login shell: argv[0] starts with '-' */
     char argv0[256];
     const char *base = strrchr(sh, '/');
