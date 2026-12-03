@@ -895,7 +895,7 @@ let handle_sdl_event e =
           in
           if name <> "" then
             ignore (Lui_app.send s.driver.app
-                      (Terminal_app.Key (name, Terminal_app.{ ctrl = mods.Input.ctrl; shift = mods.Input.shift; meta = mods.Input.meta })))
+                      (Terminal_app.Key (name, Terminal_app.{ ctrl = mods.Input.ctrl; shift = mods.Input.shift; meta = mods.Input.meta; alt = mods.Input.alt })))
         | _ -> ())
      | _ -> ())
 
@@ -1060,6 +1060,8 @@ let () =
            | "palette" -> Some Terminal_app.Palette_toggle
            | "scrollup" -> Some (Terminal_app.Scroll_rows 5)
            | "scrolldown" -> Some (Terminal_app.Scroll_rows (-5))
+           | "splitleft" -> Some Terminal_app.Split_left
+           | "splitup" -> Some Terminal_app.Split_up
            | _ -> None
          in
          match act with

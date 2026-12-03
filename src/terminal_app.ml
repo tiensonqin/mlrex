@@ -60,6 +60,7 @@ type tab = {
   mutable title : string;
   root : node;
   focus : int;                           (* focused pane id *)
+  mutable activity : bool;               (* output arrived while unfocused *)
 }
 
 type model = {
@@ -77,7 +78,7 @@ type model = {
   badge : string;
 }
 
-type mods = { ctrl : bool; shift : bool; meta : bool }
+type mods = { ctrl : bool; shift : bool; meta : bool; alt : bool }
 
 type action =
   | Pumped of int
@@ -88,6 +89,8 @@ type action =
   | Select_tab of int
   | Next_tab | Prev_tab
   | Split_right | Split_down
+  | Split_left | Split_up
+  | Move_tab of int
   | Close_pane
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
   | Focus_pane of int
@@ -126,7 +129,7 @@ let first_pane = function
 let initial =
   let root = Leaf 1 in
   ignore (spawn_pane 1 100 30);
-  { tabs = [ { tab_id = 1; title = "shell"; root; focus = 1 } ];
+  { tabs = [ { tab_id = 1; title = "shell"; root; focus = 1; activity = false } ];
     active = 0;
     next_id = 2;
     version = 0;
@@ -213,15 +216,16 @@ let write_to_focused m bytes =
 
 (* Insert a split at the focused leaf: the leaf becomes a split of the
    original pane and a fresh one. *)
-let split_at_focus horizontal m =
+let split_at_focus ?(before = false) horizontal m =
   let t = active_tab m in
   let id = m.next_id in
   ignore (spawn_pane id 80 24);
-  let root =
-    map_leaf t.focus
-      (fun () -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, Leaf t.focus, Leaf id))
-      t.root
+  let anim = { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
+  let replacement =
+    if before then Split (horizontal, anim, Leaf id, Leaf t.focus)
+    else Split (horizontal, anim, Leaf t.focus, Leaf id)
   in
+  let root = map_leaf t.focus (fun () -> replacement) t.root in
   let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id } else x) m.tabs in
   { m with tabs; next_id = id + 1; version = m.version + 1 }
 
@@ -252,7 +256,7 @@ let close_active_tab m =
     (* no tabs left: spawn a fresh one so the window is never empty *)
     let id = m.next_id in
     ignore (spawn_pane id 100 30);
-    { m with tabs = [ { tab_id = id; title = "shell"; root = Leaf id; focus = id } ];
+    { m with tabs = [ { tab_id = id; title = "shell"; root = Leaf id; focus = id; activity = false } ];
              active = 0; next_id = id + 1; version = m.version + 1 }
   | _ ->
     { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
@@ -260,7 +264,7 @@ let close_active_tab m =
 let new_tab m =
   let id = m.next_id in
   ignore (spawn_pane id 100 30);
-  let t = { tab_id = id; title = "shell"; root = Leaf id; focus = id } in
+  let t = { tab_id = id; title = "shell"; root = Leaf id; focus = id; activity = false } in
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            next_id = id + 1; version = m.version + 1 }
 
@@ -272,7 +276,11 @@ let commands : cmd list = [
   { cmd_name = "New Tab"; cmd_hint = "cmd-t"; cmd_tag = "newtab" };
   { cmd_name = "Close Tab"; cmd_hint = "cmd-w"; cmd_tag = "closetab" };
   { cmd_name = "Split Right"; cmd_hint = "cmd-d"; cmd_tag = "splitright" };
+  { cmd_name = "Split Left"; cmd_hint = "cmd-alt-left"; cmd_tag = "splitleft" };
   { cmd_name = "Split Down"; cmd_hint = "cmd-shift-d"; cmd_tag = "splitdown" };
+  { cmd_name = "Split Up"; cmd_hint = "cmd-alt-up"; cmd_tag = "splitup" };
+  { cmd_name = "Move Tab Left"; cmd_hint = "ctrl-shift-left"; cmd_tag = "movetableft" };
+  { cmd_name = "Move Tab Right"; cmd_hint = "ctrl-shift-right"; cmd_tag = "movetabright" };
   { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
   { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
   { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
@@ -283,6 +291,10 @@ let cmd_action = function
   | "newtab" -> New_tab
   | "closetab" -> Close_tab
   | "splitright" -> Split_right
+  | "splitleft" -> Split_left
+  | "splitup" -> Split_up
+  | "movetableft" -> Move_tab (-1)
+  | "movetabright" -> Move_tab 1
   | "splitdown" -> Split_down
   | "closepane" -> Close_pane
   | "undo" -> Undo_close
@@ -330,6 +342,12 @@ let rec update_inner model action =
       | "d" -> split_at_focus (not mods.shift) model
       | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
       | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
+      | "left" when mods.ctrl && mods.shift -> update_inner model (Move_tab (-1))
+      | "right" when mods.ctrl && mods.shift -> update_inner model (Move_tab 1)
+      | "left" when mods.alt -> split_at_focus ~before:true true model
+      | "right" when mods.alt -> split_at_focus true model
+      | "up" when mods.alt -> split_at_focus ~before:true false model
+      | "down" when mods.alt -> split_at_focus false model
       | _ -> model
     end else if model.palette_open then begin
       match name with
@@ -387,11 +405,32 @@ let rec update_inner model action =
       { model with tabs; active; version = model.version + 1 }
     else model
   | Select_tab i ->
+    (match List.nth_opt model.tabs i with Some tb -> tb.activity <- false | None -> ());
     if i >= 0 && i < List.length model.tabs then { model with active = i; version = model.version + 1 }
     else model
-  | Next_tab -> { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 }
-  | Prev_tab -> { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 }
+  | Next_tab ->
+    let a = (model.active + 1) mod List.length model.tabs in
+    (match List.nth_opt model.tabs a with Some tb -> tb.activity <- false | None -> ());
+    { model with active = a; version = model.version + 1 }
+  | Prev_tab ->
+    let a = (model.active - 1 + List.length model.tabs) mod List.length model.tabs in
+    (match List.nth_opt model.tabs a with Some tb -> tb.activity <- false | None -> ());
+    { model with active = a; version = model.version + 1 }
   | Split_right -> split_at_focus true model
+  | Split_left -> split_at_focus ~before:true true model
+  | Split_up -> split_at_focus ~before:true false model
+  | Move_tab dir ->
+    let n = List.length model.tabs in
+    let i = model.active in
+    let j = i + dir in
+    if n < 2 || j < 0 || j >= n then model
+    else begin
+      let arr = Array.of_list model.tabs in
+      let tmp = arr.(i) in
+      arr.(i) <- arr.(j);
+      arr.(j) <- tmp;
+      { model with tabs = Array.to_list arr; active = j; version = model.version + 1 }
+    end
   | Split_down -> split_at_focus false model
   | Close_pane ->
     let t = active_tab model in
@@ -580,6 +619,10 @@ let tick_node_animations dt node =
 
 let last_frame_time = ref 0.0
 
+let rec pane_exists id = function
+  | Leaf x -> x = id
+  | Split (_, _, a, b) -> pane_exists id a || pane_exists id b
+
 let pump_global () =
   let now = Unix.gettimeofday () in
   let slowmo = match Sys.getenv_opt "MLREX_SLOWMO" with
@@ -605,7 +648,13 @@ let pump_global () =
       let data = Mlterm.Pty.read rt.fd 65536 in
       if String.length data > 0 then begin
         Mlterm.write rt.term (Bytes.of_string data);
-        total := !total + String.length data
+        total := !total + String.length data;
+        (* activity flag: output in a pane of an unfocused tab *)
+        (match !latest_model with
+         | Some m ->
+           List.iteri (fun ti (tb : tab) ->
+             if ti <> m.active && pane_exists _id tb.root then tb.activity <- true) m.tabs
+         | None -> ())
       end else if Mlterm.Pty.child_status rt.pid <> 0 then
         rt.alive <- false
     end) registry;
@@ -783,7 +832,9 @@ let strip_view m send : t =
         ~background:(if cur then "#2e3252" else "#00000000")
         ~corner_radius:7 ~margin_horizontal:2
         ~on_pointer_down:(fun _ -> ignore (send (Select_tab i)))
-        [ text ~value:label
+        [ text ~value:(if t.activity then "● " else "")
+            ~foreground:"#5c9dff" ~font_size:"9" ~white_space:`nowrap [];
+          text ~value:label
             ~foreground:(if cur then "#e8eaf2" else "#6a6d84")
             ~font_size:"12" ~padding_horizontal:9 ~white_space:`nowrap
             ~text_alignment:`center
