@@ -311,6 +311,16 @@ let fuzzy_match query name =
   q = "" || go 0 0
 
 
+let pane_rects : (int, int * int * int * int) Hashtbl.t = Hashtbl.create 8  (* id -> x,y,w,h *)
+let mouse_xy = ref (0.0, 0.0)
+
+let pane_at x y =
+  let xi, yi = int_of_float x, int_of_float y in
+  let found = ref None in
+  Hashtbl.iter (fun id (px, py, w, h) ->
+    if xi >= px && xi < px + w && yi >= py && yi < py + h then found := Some id) pane_rects;
+  !found
+
 let rec update_inner model action =
   match action with
   | Pumped n ->
@@ -464,7 +474,9 @@ let rec update_inner model action =
        { model with tabs; version = model.version + 1 })
   | Tick -> { model with version = model.version + 1 }
   | Scroll_rows n ->
-    (match active_pane_rt model with
+    let mx, my = !mouse_xy in
+    let target = match pane_at mx my with Some id -> id | None -> (active_tab model).focus in
+    (match Hashtbl.find_opt registry target with
      | Some rt when rt.alive -> Mlterm.scroll_delta rt.term n
      | _ -> ());
     { model with version = model.version + 1 }
@@ -518,7 +530,6 @@ let cell_w = 7.83
 let cell_h_px = 16
 let cell_w_px = 8  (* nominal grid advance for column counting *)
 
-let pane_rects : (int, int * int) Hashtbl.t = Hashtbl.create 8  (* id -> px w,h *)
 
 (* The layout is deterministic: the window is window_px minus the 24px
    tab strip; each split divides its area by ratio, minus a 1px divider.
@@ -526,10 +537,10 @@ let pane_rects : (int, int * int) Hashtbl.t = Hashtbl.create 8  (* id -> px w,h 
    feedback. *)
 let compute_rects node =
   let wx, wy = !window_px in
-  let total_w = max 0 wx and total_h = max 0 (wy - 24) in
+  let total_w = max 0 wx and total_h = max 0 (wy - 34) in
   Hashtbl.reset pane_rects;
   let rec go x y w h = function
-    | Leaf id -> Hashtbl.replace pane_rects id (w, h)
+    | Leaf id -> Hashtbl.replace pane_rects id (x, y, w, h)
     | Split (horizontal, anim, a, b) ->
       let ratio = anim.cur in
       anim.px_extent <- (if horizontal then w else h);
@@ -543,12 +554,12 @@ let compute_rects node =
         go x (y + h1 + 1) w (max 0 (h - h1 - 1)) b
       end
   in
-  go 0 24 total_w total_h node
+  go 0 34 total_w total_h node
 
 let sync_sizes () =
   Hashtbl.iter (fun id rt ->
     match Hashtbl.find_opt pane_rects id with
-    | Some (w, h) when w > 0 && h > 0 ->
+    | Some (_, _, w, h) when w > 0 && h > 0 ->
       let cols, rows = Mlterm.size rt.term in
       let want_cols = max 8 (int_of_float (float w /. cell_w)) and want_rows = max 2 (h / cell_h_px) in
       if want_cols <> cols || want_rows <> rows then begin

@@ -243,7 +243,9 @@ let rec apply_actions (s : surf) acts =
            headless never types Cmd-V) *)
         (match if !headless then None else Lui_shell.clipboard_read () with
          | Some text ->
-           apply_actions s (Multi.dispatch s (Input.Paste text))
+           apply_actions s (Multi.dispatch s (Input.Paste text));
+           (* terminals paste into the shell, not the element tree *)
+           ignore (Lui_app.send s.driver.app (Terminal_app.Typed text))
          | None -> ())
       | Resize_host _ ->
         let dw, dh = drawable s in
@@ -870,6 +872,7 @@ let handle_sdl_event e =
            Letters/printables arrive as Text_input; named keys map to
            their terminal byte sequences in the app's Key action. *)
        (match input with
+        | Input.Move (mx, my) -> Terminal_app.mouse_xy := (mx, my)
         | Input.Wheel_mods (_, dy, _) ->
           (* scrollback: SDL +y means content-up, i.e. back in history *)
           ignore (Lui_app.send s.driver.app (Terminal_app.Scroll_rows (int_of_float dy)))
