@@ -547,7 +547,7 @@ let color_of tag v fallback =
   else if tag = 1 then (Lazy.force palette).(v land 0xff)
   else fallback
 
-let default_fg = "#d0d0d0"
+let default_fg = "#d8dae8"
 let default_bg = "#1a1b26"
 let desktop_bg = "#0d0e17"       (* deep space behind the cards *)
 let card_border = "#2e3048"
@@ -620,7 +620,7 @@ let pane_view send pane_id focused =
       ~corner_radius:8
       ~border_color:(if focused then "#3d4266" else card_border)
       ~border_width:1
-      ~padding:6
+      ~padding:9
       ~on_pointer_down:(fun _ -> ignore (send (Focus_pane pane_id)))
       rows
 
@@ -689,7 +689,7 @@ let strip_view m send =
       else []
     in
     [ row ~cross:`center
-        ~background:(if cur then "#26284080" else "#00000000")
+        ~background:(if cur then "#32355c" else "#00000000")
         ~corner_radius:6 ~padding_horizontal:4 ~margin:2
         ([ text ~value:label
              ~foreground:(if cur then "#e4e6ee" else "#6a6d84")
@@ -704,10 +704,10 @@ let strip_view m send =
       ~padding_horizontal:8 ~padding_vertical:2 ~white_space:`nowrap
       ~on_press:(fun () -> ignore (send New_tab)) []
   in
-  row ~background:strip_bg ~height:30 ~cross:`center ~padding_horizontal:6 (tabs @ [ new_btn ])
+  row ~height:30 ~cross:`center ~padding_horizontal:6 ([ row ~width:66 [] ] @ tabs @ [ new_btn ])
 
 let view _ctx model_s send : t =
-  column ~grow:1. ~background:desktop_bg
+  column ~grow:1. ~background:"linear-gradient(165deg, #20243f, #0b0c16)"
     [ reactive
         (fun m ->
            let t = active_tab m in
