@@ -98,6 +98,7 @@ type action =
   | Palette_input of string
   | Palette_run of string
   | Tick
+  | Scroll_rows of int
   | Dead
   | Dropped of string
   | Badge of string
@@ -423,6 +424,11 @@ let rec update_inner model action =
        let tabs = List.mapi (fun i x -> if i = model.active then { x with root; focus } else x) model.tabs in
        { model with tabs; version = model.version + 1 })
   | Tick -> { model with version = model.version + 1 }
+  | Scroll_rows n ->
+    (match active_pane_rt model with
+     | Some rt when rt.alive -> Mlterm.scroll_delta rt.term n
+     | _ -> ());
+    { model with version = model.version + 1 }
   | Palette_toggle -> Printf.eprintf "palette toggle open=%b\n%!" (not model.palette_open); { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 }
   | Palette_input q -> { model with palette_query = q; version = model.version + 1 }
   | Palette_run tag ->

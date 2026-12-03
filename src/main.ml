@@ -870,6 +870,9 @@ let handle_sdl_event e =
            Letters/printables arrive as Text_input; named keys map to
            their terminal byte sequences in the app's Key action. *)
        (match input with
+        | Input.Wheel_mods (_, dy, _) ->
+          (* scrollback: SDL +y means content-up, i.e. back in history *)
+          ignore (Lui_app.send s.driver.app (Terminal_app.Scroll_rows (int_of_float dy)))
         | Input.Text_input text ->
           ignore (Lui_app.send s.driver.app (Terminal_app.Typed text))
         | Input.Key_down (key, mods, _repeat) ->
@@ -1055,6 +1058,8 @@ let () =
            | "closepane" -> Some Terminal_app.Close_pane
            | "undo" -> Some Terminal_app.Undo_close
            | "palette" -> Some Terminal_app.Palette_toggle
+           | "scrollup" -> Some (Terminal_app.Scroll_rows 5)
+           | "scrolldown" -> Some (Terminal_app.Scroll_rows (-5))
            | _ -> None
          in
          match act with

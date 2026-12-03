@@ -327,3 +327,23 @@ CAMLprim value mlterm_take_pty_out(value vt) {
   t->pty_len = 0;
   CAMLreturn(s);
 }
+
+/* scroll_viewport: tagged delta — tag 0 top, 1 bottom, 2 delta rows
+   (signed in value[0]), 3 absolute row. */
+typedef struct {
+  int32_t tag;
+  int32_t _pad;
+  uint64_t value[2];
+} g_scroll_viewport;
+
+CAMLprim value mlterm_scroll(value vt, value tag, value rows) {
+  CAMLparam3(vt, tag, rows);
+  mlterm *t = Mlterm_val(vt);
+  g_scroll_viewport v;
+  v.tag = (int32_t)Int_val(tag);
+  v._pad = 0;
+  v.value[0] = (uint64_t)(int64_t)Int_val(rows);
+  v.value[1] = 0;
+  ghostty_terminal_scroll_viewport(t->h, &v);
+  CAMLreturn(Val_unit);
+}

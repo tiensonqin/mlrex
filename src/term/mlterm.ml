@@ -26,6 +26,11 @@ external resize : t -> cols:int -> rows:int -> cw:int -> ch:int -> unit = "mlter
 external size : t -> int * int = "mlterm_size"
 external cursor : t -> int * int = "mlterm_cursor"
 external scrollbar : t -> int * int * int = "mlterm_scrollbar"
+external scroll : t -> tag:int -> rows:int -> unit = "mlterm_scroll"
+
+let scroll_delta t rows = scroll t ~tag:2 ~rows
+let scroll_top t = scroll t ~tag:0 ~rows:0
+let scroll_bottom t = scroll t ~tag:1 ~rows:0
 external title : t -> string = "mlterm_title"
 external pwd : t -> string = "mlterm_pwd"
 external take_pty_out : t -> string = "mlterm_take_pty_out"
