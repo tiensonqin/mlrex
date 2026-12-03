@@ -1,0 +1,25 @@
+(executable
+ (name main)
+ (modules main lui_window_text demo_app)
+ (libraries
+  lui.window
+    lui
+  lui.store
+  lui.scene
+  lui.paint
+  lui.host
+  lui.layout
+  lui.a11y
+  lui.shell
+  lui.ime
+  lui.gl
+  lui.metal
+  lui.raster
+  lui.blit
+  lui.text
+  lui.sdl3
+  lui.resource
+  ocaml-signal
+  unix)
+ (preprocess (pps lui.ppx))
+ (enabled_if (= %{system} macosx)))
