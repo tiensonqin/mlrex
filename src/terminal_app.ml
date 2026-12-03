@@ -1,30 +1,60 @@
-(* mlrex terminal application: one pane v0 — a live shell in the lui
-   native backend. Elm-shaped like the demo app so the window driver
-   needs only the module name swapped.
+(* mlrex terminal application: tabs and splits over live shells in the
+   lui native backend.
 
-   Input: [Text_input] delivers typed text (and IME results); special
-   keys arrive as [Key_down]. Both are fed to the pane's PTY. Output:
-   each frame the driver asks [pump] to drain the PTY into the ghostty
-   terminal model; a version counter bumps the reactive redraw. *)
+   Architecture: pane runtime state (terminal model, pty, process) is
+   effectful and lives in a global registry keyed by pane id — the Elm
+   model holds only pure structure (tabs, split tree, focus). The window
+   driver pumps every pane once per frame via [pump_global] and forwards
+   keyboard input as actions; output arrives through [Pumped]. *)
 
 open Lui_elements
 
-type pane = {
+(* ---------- pane runtime registry (outside the model) ---------- *)
+
+type pane_rt = {
   term : Mlterm.t;
   fd : int;
   pid : int;
   mutable alive : bool;
+  mutable title : string;
+}
+
+let registry : (int, pane_rt) Hashtbl.t = Hashtbl.create 8
+
+let spawn_pane id cols rows =
+  let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
+  let fd, pid = Mlterm.Pty.spawn ~shell ~cols ~rows in
+  let rt = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true; title = "" } in
+  Hashtbl.replace registry id rt;
+  rt
+
+let kill_pane id =
+  match Hashtbl.find_opt registry id with
+  | None -> ()
+  | Some rt ->
+    rt.alive <- false;
+    (try Mlterm.Pty.close rt.fd with _ -> ());
+    Hashtbl.remove registry id
+
+(* ---------- pure model ---------- *)
+
+type node =
+  | Leaf of int                          (* pane id *)
+  | Split of bool * float * node * node  (* horizontal?, ratio, first, second *)
+
+type tab = {
+  tab_id : int;
+  mutable title : string;
+  root : node;
+  focus : int;                           (* focused pane id *)
 }
 
 type model = {
-  pane : pane;
-  version : int;      (* bumps when the screen changed — drives redraw *)
-  cell_w : int;       (* px per cell, measured once per font size *)
-  cell_h : int;
-  cols : int;
-  rows : int;
-  font_size : float;
-  (* driver-compat surface (shared host driver contract) *)
+  tabs : tab list;
+  active : int;                          (* index into tabs *)
+  next_id : int;
+  version : int;
+  (* driver-compat surface *)
   req_notify : int;
   req_clipboard : int;
   req_a11y : int;
@@ -32,10 +62,19 @@ type model = {
   badge : string;
 }
 
+type mods = { ctrl : bool; shift : bool; meta : bool }
+
 type action =
-  | Pumped of int        (* bytes consumed this frame *)
+  | Pumped of int
   | Typed of string
-  | Key of string * bool (* key name, ctrl held *)
+  | Key of string * mods
+  | New_tab
+  | Close_tab
+  | Select_tab of int
+  | Next_tab | Prev_tab
+  | Split_right | Split_down
+  | Close_pane
+  | Focus_dir of string                  (* "left" "right" "up" "down" *)
   | Dead
   | Dropped of string
   | Badge of string
@@ -47,44 +86,147 @@ type action =
 
 and popup = P_toast
 
-let font_size = 13.0
+let pane_count node =
+  let rec go = function
+    | Leaf _ -> 1
+    | Split (_, _, a, b) -> go a + go b
+  in
+  go node
 
-(* approximate cell metrics for JetBrains Mono-ish monospace; refined by
-   measuring once the text engine is up *)
-let cell_wf = 7.8
-let cell_hf = 17.0
-
-let live_pane : pane option ref = ref None
-
-let spawn cols rows =
-  let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
-  let fd, pid = Mlterm.Pty.spawn ~shell ~cols ~rows in
-  let p = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true } in
-  live_pane := Some p;
-  ignore (Mlterm.Pty.write fd (Bytes.of_string "echo line-one; echo line-two; echo line-three
-"));
-  p
+let first_pane = function
+  | Leaf id -> id
+  | Split (_, _, a, _) ->
+    let rec go = function Leaf id -> id | Split (_, _, x, _) -> go x in
+    go a
 
 let initial =
-  let cols = 100 and rows = 30 in
-  { pane = spawn cols rows;
+  let root = Leaf 1 in
+  ignore (spawn_pane 1 100 30);
+  { tabs = [ { tab_id = 1; title = "shell"; root; focus = 1 } ];
+    active = 0;
+    next_id = 2;
     version = 0;
-    cell_w = int_of_float cell_wf;
-    cell_h = int_of_float cell_hf;
-    cols; rows; font_size;
     req_notify = 0; req_clipboard = 0; req_a11y = 0;
     items = []; badge = "" }
 
-let update model action =
+let active_tab m = List.nth m.tabs m.active
+
+(* Replace the focused leaf in a split tree. *)
+let map_leaf target f node =
+  let rec go = function
+    | Leaf id when id = target -> f ()
+    | Leaf id -> Leaf id
+    | Split (h, r, a, b) -> Split (h, r, go a, go b)
+  in
+  go node
+
+(* Remove a leaf; collapses its parent split to the sibling. *)
+let remove_leaf target node =
+  let rec go = function
+    | Leaf id -> if id = target then None else Some (Leaf id)
+    | Split (h, r, a, b) ->
+      match go a, go b with
+      | None, None -> None
+      | None, Some x -> Some x
+      | Some x, None -> Some x
+      | Some a', Some b' -> Some (Split (h, r, a', b'))
+  in
+  go node
+
+let active_pane_rt m =
+  let t = active_tab m in
+  Hashtbl.find_opt registry t.focus
+
+let write_to_focused m bytes =
+  match active_pane_rt m with
+  | Some rt when rt.alive -> ignore (Mlterm.Pty.write rt.fd bytes)
+  | _ -> ()
+
+(* Insert a split at the focused leaf: the leaf becomes a split of the
+   original pane and a fresh one. *)
+let split_at_focus horizontal m =
+  let t = active_tab m in
+  let id = m.next_id in
+  ignore (spawn_pane id 80 24);
+  let root =
+    map_leaf t.focus
+      (fun () -> Split (horizontal, 0.5, Leaf t.focus, Leaf id))
+      t.root
+  in
+  let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id } else x) m.tabs in
+  { m with tabs; next_id = id + 1; version = m.version + 1 }
+
+let close_focused_pane m =
+  let t = active_tab m in
+  if pane_count t.root <= 1 then m   (* last pane: closing means closing the tab, handled by caller *)
+  else begin
+    kill_pane t.focus;
+    match remove_leaf t.focus t.root with
+    | None -> m
+    | Some root ->
+      let focus = first_pane root in
+      let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus } else x) m.tabs in
+      { m with tabs; version = m.version + 1 }
+  end
+
+let close_active_tab m =
+  let t = active_tab m in
+  (* kill all panes of the tab *)
+  let rec kill_all = function
+    | Leaf id -> kill_pane id
+    | Split (_, _, a, b) -> kill_all a; kill_all b
+  in
+  kill_all t.root;
+  let tabs = List.filteri (fun i _ -> i <> m.active) m.tabs in
+  match tabs with
+  | [] ->
+    (* no tabs left: spawn a fresh one so the window is never empty *)
+    let id = m.next_id in
+    ignore (spawn_pane id 100 30);
+    { m with tabs = [ { tab_id = id; title = "shell"; root = Leaf id; focus = id } ];
+             active = 0; next_id = id + 1; version = m.version + 1 }
+  | _ ->
+    { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
+
+let new_tab m =
+  let id = m.next_id in
+  ignore (spawn_pane id 100 30);
+  let t = { tab_id = id; title = "shell"; root = Leaf id; focus = id } in
+  { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
+           next_id = id + 1; version = m.version + 1 }
+
+let update_inner model action =
   match action with
-  | Pumped n -> Printf.eprintf "[probe] Pumped %d\n%!" n; if n > 0 then { model with version = model.version + 1 } else model
-  | Typed s ->
-    if model.pane.alive then ignore (Mlterm.Pty.write model.pane.fd (Bytes.of_string s));
-    model
-  | Key (name, ctrl) ->
-    if model.pane.alive then begin
+  | Pumped n ->
+    if n > 0 then begin
+      (* pick up pane titles for the tab strip *)
+      List.iter (fun (t : tab) ->
+        let rec refresh = function
+          | Leaf id ->
+            (match Hashtbl.find_opt registry id with
+             | Some rt ->
+               let ti = Mlterm.title rt.term in
+               if ti <> "" && ti <> rt.title then rt.title <- ti
+             | None -> ())
+          | Split (_, _, a, b) -> refresh a; refresh b
+        in
+        refresh t.root) model.tabs;
+      { model with version = model.version + 1 }
+    end else model
+  | Typed s -> write_to_focused model (Bytes.of_string s); model
+  | Key (name, mods) ->
+    (* meta (cmd) drives the app's own commands; everything else is shell input *)
+    if mods.meta then begin
+      match name with
+      | "t" -> new_tab model
+      | "w" -> close_active_tab model
+      | "d" -> split_at_focus (not mods.shift) model
+      | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
+      | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
+      | _ -> model
+    end else begin
       let bytes =
-        match name, ctrl with
+        match name, mods.ctrl with
         | "return", _ -> Some "\r"
         | "backspace", _ -> Some "\x7f"
         | "tab", _ -> Some "\t"
@@ -99,44 +241,108 @@ let update model action =
         | "pageup", _ -> Some "\x1b[5~"
         | "pagedown", _ -> Some "\x1b[6~"
         | k, true when String.length k = 1 ->
-          (* ctrl+letter → control byte *)
           let c = Char.lowercase_ascii k.[0] in
           if c >= 'a' && c <= 'z' then Some (String.make 1 (Char.chr (Char.code c - 96)))
           else None
         | _ -> None
       in
-      match bytes with
-      | Some b ->
-        ignore (Mlterm.Pty.write model.pane.fd (Bytes.of_string b))
-      | None -> ()
-    end;
-    model
+      (match bytes with
+       | Some b -> write_to_focused model (Bytes.of_string b)
+       | None -> ());
+      model
+    end
+  | New_tab -> new_tab model
+  | Close_tab -> close_active_tab model
+  | Select_tab i ->
+    if i >= 0 && i < List.length model.tabs then { model with active = i; version = model.version + 1 }
+    else model
+  | Next_tab -> { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 }
+  | Prev_tab -> { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 }
+  | Split_right -> split_at_focus true model
+  | Split_down -> split_at_focus false model
+  | Close_pane ->
+    let t = active_tab model in
+    if pane_count t.root <= 1 then close_active_tab model
+    else close_focused_pane model
+  | Focus_dir _ -> model   (* TODO: tree navigation *)
   | Dead -> model
   | Dropped _ -> model
   | Badge badge -> { model with badge }
   | Tab _ -> model
   | Open _ | Req_notify | Req_clipboard | Req_a11y -> model
 
-(* Drain pending output into the terminal model; called by the driver
-   each frame. Returns byte count so the driver can dispatch [Pumped]. *)
-let pump model =
-  if not model.pane.alive then 0
-  else begin
-    let data = Mlterm.Pty.read model.pane.fd 65536 in
-    if String.length data > 0 then begin
-      Mlterm.write model.pane.term (Bytes.of_string data);
-      String.length data
-    end else begin
-      if Mlterm.Pty.child_status model.pane.pid <> 0 then model.pane.alive <- false;
-      0
-    end
-  end
+(* Resize a leaf-region assignment: the view layer computes each pane's
+   pixel rect during layout; resizing terminals to fit happens here,
+   driven by the layout pass writing into this table. *)
+let window_px = ref (900, 600)
+let cell_w_px = 8
+let cell_h_px = 17
 
-(* ---- rendering ---- *)
+let pane_rects : (int, int * int) Hashtbl.t = Hashtbl.create 8  (* id -> px w,h *)
+
+(* The layout is deterministic: the window is window_px minus the 24px
+   tab strip; each split divides its area by ratio, minus a 1px divider.
+   Computing rects here keeps terminal sizes in sync without layout
+   feedback. *)
+let compute_rects node =
+  let wx, wy = !window_px in
+  let total_w = max 0 wx and total_h = max 0 (wy - 24) in
+  Hashtbl.reset pane_rects;
+  let rec go x y w h = function
+    | Leaf id -> Hashtbl.replace pane_rects id (w, h)
+    | Split (horizontal, ratio, a, b) ->
+      if horizontal then begin
+        let w1 = int_of_float (float_of_int w *. ratio) in
+        go x y w1 h a;
+        go (x + w1 + 1) y (max 0 (w - w1 - 1)) h b
+      end else begin
+        let h1 = int_of_float (float_of_int h *. ratio) in
+        go x y w h1 a;
+        go x (y + h1 + 1) w (max 0 (h - h1 - 1)) b
+      end
+  in
+  go 0 24 total_w total_h node
+
+let sync_sizes () =
+  Hashtbl.iter (fun id rt ->
+    match Hashtbl.find_opt pane_rects id with
+    | Some (w, h) when w > 0 && h > 0 ->
+      let cols, rows = Mlterm.size rt.term in
+      let want_cols = max 8 (w / cell_w_px) and want_rows = max 2 (h / cell_h_px) in
+      if want_cols <> cols || want_rows <> rows then begin
+        Mlterm.resize rt.term ~cols:want_cols ~rows:want_rows ~cw:cell_w_px ~ch:cell_h_px;
+        Mlterm.Pty.resize rt.fd ~cols:want_cols ~rows:want_rows
+      end
+    | _ -> ()) registry
+
+(* ---------- per-frame pump ---------- *)
+
+let latest_model : model option ref = ref None
+
+let pump_global () =
+  (match !latest_model with
+   | Some m ->
+     let t = active_tab m in
+     compute_rects t.root;
+     sync_sizes ()
+   | None -> ());
+  let total = ref 0 in
+  Hashtbl.iter (fun _id rt ->
+    if rt.alive then begin
+      let data = Mlterm.Pty.read rt.fd 65536 in
+      if String.length data > 0 then begin
+        Mlterm.write rt.term (Bytes.of_string data);
+        total := !total + String.length data
+      end else if Mlterm.Pty.child_status rt.pid <> 0 then
+        rt.alive <- false
+    end) registry;
+  !total
+
+
+(* ---------- rendering ---------- *)
 
 let hex_of_rgb v = Printf.sprintf "#%06x" (v land 0xffffff)
 
-(* 256-color palette, xterm standard *)
 let palette : string array Lazy.t = lazy (
   Array.init 256 (fun i ->
     if i < 16 then
@@ -159,8 +365,6 @@ let color_of tag v fallback =
 let default_fg = "#d0d0d0"
 let default_bg = "#1a1b26"
 
-(* Group a row's cells into same-styled runs. [cursor_x] inverts that
-   cell's colors: the block cursor. *)
 let runs_of_row ?(cursor_x = -1) cells =
   let runs = ref [] in
   let cur_text = Buffer.create 64 in
@@ -183,7 +387,7 @@ let runs_of_row ?(cursor_x = -1) cells =
   flush ();
   List.rev !runs
 
-let row_view cells _y cell_h cursor_x =
+let row_view cells cell_h cursor_x =
   let runs = runs_of_row ~cursor_x cells in
   row ~height:cell_h
     (List.map (fun (key, txt) ->
@@ -196,55 +400,76 @@ let row_view cells _y cell_h cursor_x =
          ~font_family:"Menlo" ~font_size:"13" ~white_space:`pre_wrap [])
        runs)
 
+let pane_view pane_id focused =
+  match Hashtbl.find_opt registry pane_id with
+  | None -> column ~grow:1. []
+  | Some rt ->
+    let cx, cy = Mlterm.cursor rt.term in
+    let _cols, nrows = Mlterm.size rt.term in
+    let rows = List.init nrows (fun y ->
+      let cells = Mlterm.row rt.term y in
+      row_view cells cell_h_px (if y = cy && focused then cx else -1))
+    in
+    column ~grow:1. ~background:default_bg rows
+
+(* The split tree lays out recursively: each split is a row or column
+   dividing space by ratio, with a 1px divider between. *)
+let rec node_view focus_id = function
+  | Leaf id -> pane_view id (id = focus_id)
+  | Split (horizontal, ratio, a, b) ->
+    let va = node_view focus_id a and vb = node_view focus_id b in
+    let divider =
+      if horizontal then column ~width:1 ~background:"#3a3b4d" []
+      else row ~height:1 ~background:"#3a3b4d" []
+    in
+    if horizontal then
+      row ~grow:1.
+        [ column ~grow:ratio [ va ]; divider; column ~grow:(1.0 -. ratio) [ vb ] ]
+    else
+      column ~grow:1.
+        [ row ~grow:ratio [ va ]; divider; row ~grow:(1.0 -. ratio) [ vb ] ]
+
+(* Tab strip: a row of tab buttons. *)
+let strip_view m send =
+  let tabs = List.mapi (fun i (t : tab) ->
+    let cur = i = m.active in
+    let label =
+      let pane_title =
+        match Hashtbl.find_opt registry t.focus with
+        | Some rt when rt.title <> "" -> rt.title
+        | _ -> t.title
+      in
+      Printf.sprintf "%d %s" (i + 1) pane_title
+    in
+    text ~value:label
+      ~foreground:(if cur then "#e4e6ee" else "#7a7d94")
+      ~background:(if cur then "#2a2b3d" else "#202130")
+      ~font_size:"12" ~padding_horizontal:10 ~padding_vertical:4
+      ~on_press:(fun () -> ignore (send (Select_tab i)))
+      [])
+    m.tabs
+  in
+  let new_btn =
+    text ~value:"+" ~foreground:"#7a7d94" ~background:"#202130" ~font_size:"12"
+      ~padding_horizontal:8 ~padding_vertical:4
+      ~on_press:(fun () -> ignore (send New_tab)) []
+  in
+  row ~background:"#1e1f2e" ~height:24 (tabs @ [ new_btn ])
+
 let view _ctx model_s send : t =
-  let _ = send in
   column ~grow:1. ~background:default_bg
-    [ reactive
+    [ strip_view (Lui_elements.get model_s) send;
+      reactive
         (fun m ->
-           let cx, cy = Mlterm.cursor m.pane.term in
-           let _cols, nrows = Mlterm.size m.pane.term in
-           let rows = List.init nrows (fun y ->
-             let cells = Mlterm.row m.pane.term y in
-             row_view cells y m.cell_h (if y = cy then cx else -1))
-           in
-           column ~grow:1. rows)
+           let t = active_tab m in
+           node_view t.focus t.root)
         model_s ]
 
-(* Window pixel size, written by the driver on resize events. *)
-let window_px = ref (900, 600)
+let update model action =
+  let m = update_inner model action in
+  latest_model := Some m;
+  m
 
-(* Menlo 13 cell metrics: measured advance/line-height in logical px. *)
-let cell_w_px = 8
-let cell_h_px = 17
-
-(* [pump_global] is what the window driver calls once per frame: drains
-   every live pane's PTY into its terminal model. Returns total bytes so
-   the driver can nudge a redraw. *)
-let pump_global () =
-  match !live_pane with
-  | None -> 0
-  | Some p ->
-    if not p.alive then 0
-    else begin
-      (* track the window size: resize terminal + pty when it changes *)
-      let wx, wy = !window_px in
-      if wx > 0 && wy > 0 then begin
-        let cols, rows = Mlterm.size p.term in
-        let want_cols = max 20 ((wx - 8) / cell_w_px)
-        and want_rows = max 4 ((wy - 8) / cell_h_px) in
-        if want_cols <> cols || want_rows <> rows then begin
-          Mlterm.resize p.term ~cols:want_cols ~rows:want_rows ~cw:cell_w_px ~ch:cell_h_px;
-          Mlterm.Pty.resize p.fd ~cols:want_cols ~rows:want_rows
-        end
-      end;
-      let data = Mlterm.Pty.read p.fd 65536 in
-      if String.length data > 0 then begin
-        Mlterm.write p.term (Bytes.of_string data);
-        String.length data
-      end else begin
-        if Mlterm.Pty.child_status p.pid <> 0 then p.alive <- false;
-        0
-      end
-    end
-
-let create backend = Lui_app.create backend initial update view
+let create backend =
+  latest_model := Some initial;
+  Lui_app.create backend initial update view

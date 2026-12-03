@@ -889,7 +889,7 @@ let handle_sdl_event e =
           in
           if name <> "" then
             ignore (Lui_app.send s.driver.app
-                      (Terminal_app.Key (name, mods.Input.ctrl)))
+                      (Terminal_app.Key (name, Terminal_app.{ ctrl = mods.Input.ctrl; shift = mods.Input.shift; meta = mods.Input.meta })))
         | _ -> ())
      | _ -> ())
 
