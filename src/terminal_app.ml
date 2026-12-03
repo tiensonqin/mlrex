@@ -364,7 +364,10 @@ let last_frame_time = ref 0.0
 
 let pump_global () =
   let now = Unix.gettimeofday () in
-  let dt = if !last_frame_time = 0.0 then 0.016 else Float.min 0.05 (now -. !last_frame_time) in
+  let slowmo = match Sys.getenv_opt "MLREX_SLOWMO" with
+    | Some v -> (try Float.of_string v with _ -> 1.0)
+    | None -> 1.0 in
+  let dt = (if !last_frame_time = 0.0 then 0.016 else Float.min 0.05 (now -. !last_frame_time)) /. slowmo in
   last_frame_time := now;
   let animating =
     match !latest_model with
