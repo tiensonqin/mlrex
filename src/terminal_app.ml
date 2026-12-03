@@ -67,6 +67,8 @@ type model = {
   active : int;                          (* index into tabs *)
   next_id : int;
   version : int;
+  palette_open : bool;
+  palette_query : string;
   (* driver-compat surface *)
   req_notify : int;
   req_clipboard : int;
@@ -92,6 +94,9 @@ type action =
   | Collapse_now of int
   | Undo_close
   | Close_tab_at of int
+  | Palette_toggle
+  | Palette_input of string
+  | Palette_run of string
   | Dead
   | Dropped of string
   | Badge of string
@@ -123,6 +128,8 @@ let initial =
     active = 0;
     next_id = 2;
     version = 0;
+    palette_open = false;
+    palette_query = "";
     req_notify = 0; req_clipboard = 0; req_a11y = 0;
     items = []; badge = "" }
 
@@ -255,6 +262,41 @@ let new_tab m =
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            next_id = id + 1; version = m.version + 1 }
 
+(* ---------- command palette ---------- *)
+
+type cmd = { cmd_name : string; cmd_hint : string; cmd_tag : string }
+
+let commands : cmd list = [
+  { cmd_name = "New Tab"; cmd_hint = "cmd-t"; cmd_tag = "newtab" };
+  { cmd_name = "Close Tab"; cmd_hint = "cmd-w"; cmd_tag = "closetab" };
+  { cmd_name = "Split Right"; cmd_hint = "cmd-d"; cmd_tag = "splitright" };
+  { cmd_name = "Split Down"; cmd_hint = "cmd-shift-d"; cmd_tag = "splitdown" };
+  { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
+  { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
+  { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
+  { cmd_name = "Previous Tab"; cmd_hint = "cmd-shift-["; cmd_tag = "prevtab" };
+]
+
+let cmd_action = function
+  | "newtab" -> New_tab
+  | "closetab" -> Close_tab
+  | "splitright" -> Split_right
+  | "splitdown" -> Split_down
+  | "closepane" -> Close_pane
+  | "undo" -> Undo_close
+  | "nexttab" -> Next_tab
+  | "prevtab" -> Prev_tab
+  | _ -> Dead
+
+(* subsequence fuzzy match, case-insensitive *)
+let fuzzy_match query name =
+  let q = String.lowercase_ascii query and n = String.lowercase_ascii name in
+  let rec go qi ni =
+    qi >= String.length q || (ni < String.length n && (if q.[qi] = n.[ni] then go (qi+1) (ni+1) else go qi (ni+1)))
+  in
+  q = "" || go 0 0
+
+
 let rec update_inner model action =
   match action with
   | Pumped n ->
@@ -273,16 +315,32 @@ let rec update_inner model action =
         refresh t.root) model.tabs;
       { model with version = model.version + 1 }
     end else model
-  | Typed s -> write_to_focused model (Bytes.of_string s); model
+  | Typed s ->
+    if model.palette_open then { model with palette_query = model.palette_query ^ s; version = model.version + 1 }
+    else begin write_to_focused model (Bytes.of_string s); model end
   | Key (name, mods) ->
     (* meta (cmd) drives the app's own commands; everything else is shell input *)
     if mods.meta then begin
       match name with
+      | "p" -> if mods.shift then { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 } else model
       | "t" -> if mods.shift then update_inner model Undo_close else new_tab model
       | "w" -> close_active_tab model
       | "d" -> split_at_focus (not mods.shift) model
       | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
       | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
+      | _ -> model
+    end else if model.palette_open then begin
+      match name with
+      | "escape" -> { model with palette_open = false; palette_query = ""; version = model.version + 1 }
+      | "backspace" ->
+        let q = model.palette_query in
+        let q = if String.length q > 0 then String.sub q 0 (String.length q - 1) else q in
+        { model with palette_query = q; version = model.version + 1 }
+      | "return" ->
+        let matches = List.filter (fun c -> fuzzy_match model.palette_query c.cmd_name) commands in
+        (match matches with
+         | c :: _ -> update_inner { model with palette_open = false; palette_query = ""; version = model.version + 1 } (cmd_action c.cmd_tag)
+         | [] -> { model with palette_open = false; palette_query = ""; version = model.version + 1 })
       | _ -> model
     end else begin
       let bytes =
@@ -363,6 +421,11 @@ let rec update_inner model action =
        let focus = if t.focus = id then first_pane root else t.focus in
        let tabs = List.mapi (fun i x -> if i = model.active then { x with root; focus } else x) model.tabs in
        { model with tabs; version = model.version + 1 })
+  | Palette_toggle -> Printf.eprintf "palette toggle open=%b\n%!" (not model.palette_open); { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 }
+  | Palette_input q -> { model with palette_query = q; version = model.version + 1 }
+  | Palette_run tag ->
+    let m = { model with palette_open = false; palette_query = ""; version = model.version + 1 } in
+    update_inner m (cmd_action tag)
   | Undo_close ->
     (match !closed_stack with
      | [] -> model
@@ -629,9 +692,10 @@ let pane_view send pane_id focused =
       let cells = Mlterm.row rt.term y in
       row_view cells cell_h_px (if y = cy && focused then cx else -1))
     in
-    column ~grow:1. ~margin:3
+    column ~grow:1. ~margin:6
       ~background:(if focused then default_bg else "#14151f")
       ~corner_radius:8
+      ~shadow:"0 10 30 0 #000000cc"
       ~border_color:(if focused then "#3d4266" else card_border)
       ~border_width:1
       ~padding:9
@@ -719,6 +783,29 @@ let strip_view m send : t =
   row ~height:34 ~cross:`center ~padding_horizontal:4
     ([ row ~width:70 [] ] @ tabs @ [ new_btn ])
 
+let palette_view m send : t list =
+  if not m.palette_open then []
+  else
+    let matches = List.filter (fun c -> fuzzy_match m.palette_query c.cmd_name) commands in
+    let rows = List.mapi (fun i c ->
+      row ~cross:`center ~padding_horizontal:12 ~padding_vertical:5
+        ~background:(if i = 0 then "#2e3252" else "#00000000")
+        ~corner_radius:5
+        ~on_pointer_down:(fun _ -> ignore (send (Palette_run c.cmd_tag)))
+        [ text ~value:c.cmd_name ~foreground:"#e8eaf2" ~font_size:"13" ~grow:1. [];
+          text ~value:c.cmd_hint ~foreground:"#6a6d84" ~font_size:"11" [] ])
+      matches
+    in
+    [ row ~grow:1. ~main:`center
+        [ column ~width:420 ~margin_top:60
+            ~background:"#1e2033" ~corner_radius:10 ~border_width:1 ~border_color:"#3d4266"
+            ~padding:6
+            ([ row ~padding_horizontal:10 ~padding_vertical:6
+                 [ text ~value:(if m.palette_query = "" then "Type a command…" else m.palette_query)
+                     ~foreground:(if m.palette_query = "" then "#6a6d84" else "#e8eaf2")
+                     ~font_size:"13" ~white_space:`nowrap [] ] ]
+             @ rows) ] ]
+
 let view _ctx model_s send : t =
   column ~grow:1. ~background:"linear-gradient(165deg, #20243f, #0b0c16)"
     [ reactive
@@ -726,7 +813,9 @@ let view _ctx model_s send : t =
            let t = active_tab m in
            column ~grow:1.
              [ strip_view m send;
-               node_view send t.focus t.root ])
+               overlay ~grow:1.
+                 [ node_view send t.focus t.root;
+                   row ~grow:1. (palette_view m send) ] ])
         model_s ]
 
 let update model action =

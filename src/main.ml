@@ -1045,6 +1045,7 @@ let () =
            | "nexttab" -> Some Terminal_app.Next_tab
            | "closepane" -> Some Terminal_app.Close_pane
            | "undo" -> Some Terminal_app.Undo_close
+           | "palette" -> Some Terminal_app.Palette_toggle
            | _ -> None
          in
          match act with
