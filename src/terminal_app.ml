@@ -38,6 +38,9 @@ let kill_pane id =
 
 let anim_debug = Sys.getenv_opt "MLREX_DEBUG_ANIM" <> None
 
+(* undo-close stack: most recent first *)
+let closed_stack : (int * bool list * bool * string) list ref = ref []
+
 (* ---------- pure model ---------- *)
 
 type anim = {
@@ -87,6 +90,7 @@ type action =
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
   | Focus_pane of int
   | Collapse_now of int
+  | Undo_close
   | Dead
   | Dropped of string
   | Badge of string
@@ -132,6 +136,29 @@ let map_leaf target f node =
   in
   go node
 
+(* Position of a leaf as a path: each step records whether the subtree
+   containing the leaf was the first (true) or second child, outermost
+   split last. *)
+let rec path_of target = function
+  | Leaf _ -> Some []
+  | Split (_, _, a, b) ->
+    (match path_of target a with
+     | Some rest -> Some (true :: rest)
+     | None ->
+       match path_of target b with
+       | Some rest -> Some (false :: rest)
+       | None -> None)
+
+(* Insert a leaf at a recorded path, splitting the node found there.
+   Falls back to splitting the closest existing ancestor when the tree
+   shape changed since the path was recorded. *)
+let rec insert_at path horizontal new_leaf node =
+  match path, node with
+  | [], leaf -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, leaf, new_leaf)
+  | true :: rest, Split (h, anim, a, b) -> Split (h, anim, insert_at rest horizontal new_leaf a, b)
+  | false :: rest, Split (h, anim, a, b) -> Split (h, anim, a, insert_at rest horizontal new_leaf b)
+  | _, Leaf _ -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, node, new_leaf)
+
 (* Find the parent split of a leaf: its anim and whether the leaf is
    the first child. *)
 let rec find_parent target = function
@@ -142,6 +169,15 @@ let rec find_parent target = function
     (match find_parent target a with
      | Some _ as r -> r
      | None -> find_parent target b)
+
+let rec find_parent_orientation target = function
+  | Leaf _ -> None
+  | Split (h, _, Leaf a, _) when a = target -> Some h
+  | Split (h, _, _, Leaf b) when b = target -> Some h
+  | Split (_, _, a, b) ->
+    (match find_parent_orientation target a with
+     | Some _ as r -> r
+     | None -> find_parent_orientation target b)
 
 (* Remove a leaf; collapses its parent split to the sibling. *)
 let remove_leaf target node =
@@ -218,7 +254,7 @@ let new_tab m =
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            next_id = id + 1; version = m.version + 1 }
 
-let update_inner model action =
+let rec update_inner model action =
   match action with
   | Pumped n ->
     if n > 0 then begin
@@ -241,7 +277,7 @@ let update_inner model action =
     (* meta (cmd) drives the app's own commands; everything else is shell input *)
     if mods.meta then begin
       match name with
-      | "t" -> new_tab model
+      | "t" -> if mods.shift then update_inner model Undo_close else new_tab model
       | "w" -> close_active_tab model
       | "d" -> split_at_focus (not mods.shift) model
       | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
@@ -298,14 +334,43 @@ let update_inner model action =
     end
   | Collapse_now id ->
     if anim_debug then Printf.eprintf "collapse_now %d\n%!" id;
-    kill_pane id;
     let t = active_tab model in
+    (* remember position for undo-close: path, split orientation, cwd *)
+    (match path_of id t.root, find_parent id t.root, Hashtbl.find_opt registry id with
+     | Some path, Some (_, _), Some rt ->
+       let horizontal = match find_parent_orientation id t.root with Some h -> h | None -> true in
+       let cwd = Mlterm.pwd rt.term in
+       closed_stack := (t.tab_id, path, horizontal, cwd) :: !closed_stack
+     | _ -> ());
+    kill_pane id;
     (match remove_leaf id t.root with
      | None -> model
      | Some root ->
        let focus = if t.focus = id then first_pane root else t.focus in
        let tabs = List.mapi (fun i x -> if i = model.active then { x with root; focus } else x) model.tabs in
        { model with tabs; version = model.version + 1 })
+  | Undo_close ->
+    (match !closed_stack with
+     | [] -> model
+     | (tab_id, path, horizontal, cwd) :: rest ->
+       closed_stack := rest;
+       (* restore into the remembered tab when it still exists, else the active one *)
+       let idx =
+         match List.find_index (fun (x : tab) -> x.tab_id = tab_id) model.tabs with
+         | Some i -> i
+         | None -> model.active
+       in
+       let id = model.next_id in
+       ignore (spawn_pane id 80 24);
+       (* best-effort cwd restore: the shell starts in ~; cd over *)
+       (match Hashtbl.find_opt registry id with
+        | Some rt when cwd <> "" ->
+          ignore (Mlterm.Pty.write rt.fd (Bytes.of_string (Printf.sprintf "cd %s\n" cwd)))
+        | _ -> ());
+       let tx = List.nth model.tabs idx in
+       let root = insert_at path horizontal (Leaf id) tx.root in
+       let tabs = List.mapi (fun i x -> if i = idx then { x with root; focus = id } else x) model.tabs in
+       { model with tabs; active = idx; next_id = id + 1; version = model.version + 1 })
   | Focus_dir _ -> model   (* TODO: tree navigation *)
   | Focus_pane id ->
     let t = active_tab model in
