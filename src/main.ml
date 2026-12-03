@@ -154,6 +154,9 @@ let use_cpu = ref false
 let prefer_metal = ref false
 let frames_target : int option ref = ref None
 let iter_no = ref 0
+let blink_phase = ref 0
+let boot_t0 = ref (Unix.gettimeofday())
+let inject_fired = ref false
 (* Model actions the macOS shell layer queues out-of-band (menu-bar
    icon menu): the event drain sends them into the focused window's
    app on the next frame, same as pointer input. *)
@@ -1032,6 +1035,12 @@ let () =
        matching where a real SDL drop would land. Multi-window runs
        additionally route a Tab into the LAST window — a deterministic
        input that proves per-window routing and diverges its scene. *)
+    (match Sys.getenv_opt "MLREX_WRITE" with
+     | Some bytes when not !inject_fired && Unix.gettimeofday() -. !boot_t0 > 2.0 ->
+       inject_fired := true;
+       Printf.eprintf "inject fire iter=%d\n%!" !iter_no;
+       Terminal_app.inject_input_debug bytes
+     | _ -> ());
     (match Sys.getenv_opt "MLREX_SCRIPT" with
      | Some script when !iter_no >= 10 && !iter_no mod 20 = 10 ->
        let actions = String.split_on_char ',' script in
@@ -1084,6 +1093,16 @@ let () =
                ~host_wants_frame:false
                ~now_ms));
     incr iter_no;
+    (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
+     if phase <> !blink_phase then begin
+       blink_phase := phase;
+       Terminal_app.blink_on := phase mod 2 = 0;
+       Multi.iter windows (fun s ->
+         ignore (Lui_app.send s.driver.app Terminal_app.Tick))
+     end);
+    (* heartbeat: the terminal always ticks — cursor blink, shell output
+       in unfocused tabs, and test injection all need a bounded wait *)
+    wait_ms := Float.min !wait_ms 250.;
     (* keep the loop turning while scripted test actions remain *)
     (match Sys.getenv_opt "MLREX_SCRIPT" with
      | Some script ->

@@ -97,6 +97,7 @@ type action =
   | Palette_toggle
   | Palette_input of string
   | Palette_run of string
+  | Tick
   | Dead
   | Dropped of string
   | Badge of string
@@ -421,6 +422,7 @@ let rec update_inner model action =
        let focus = if t.focus = id then first_pane root else t.focus in
        let tabs = List.mapi (fun i x -> if i = model.active then { x with root; focus } else x) model.tabs in
        { model with tabs; version = model.version + 1 })
+  | Tick -> { model with version = model.version + 1 }
   | Palette_toggle -> Printf.eprintf "palette toggle open=%b\n%!" (not model.palette_open); { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 }
   | Palette_input q -> { model with palette_query = q; version = model.version + 1 }
   | Palette_run tag ->
@@ -465,8 +467,11 @@ let rec update_inner model action =
    pixel rect during layout; resizing terminals to fit happens here,
    driven by the layout pass writing into this table. *)
 let window_px = ref (900, 600)
-let cell_w_px = 8
-let cell_h_px = 17
+(* measured: Menlo 13px advance is 7.83px, line height ~15.1 — hardcoded
+   integer cells drift the cursor off the text grid on long lines *)
+let cell_w = 7.83
+let cell_h_px = 16
+let cell_w_px = 8  (* nominal grid advance for column counting *)
 
 let pane_rects : (int, int * int) Hashtbl.t = Hashtbl.create 8  (* id -> px w,h *)
 
@@ -500,7 +505,7 @@ let sync_sizes () =
     match Hashtbl.find_opt pane_rects id with
     | Some (w, h) when w > 0 && h > 0 ->
       let cols, rows = Mlterm.size rt.term in
-      let want_cols = max 8 (w / cell_w_px) and want_rows = max 2 (h / cell_h_px) in
+      let want_cols = max 8 (int_of_float (float w /. cell_w)) and want_rows = max 2 (h / cell_h_px) in
       if want_cols <> cols || want_rows <> rows then begin
         Mlterm.resize rt.term ~cols:want_cols ~rows:want_rows ~cw:cell_w_px ~ch:cell_h_px;
         Mlterm.Pty.resize rt.fd ~cols:want_cols ~rows:want_rows
@@ -630,6 +635,8 @@ let desktop_bg = "#0d0e17"       (* deep space behind the cards *)
 let card_border = "#2e3048"
 let strip_bg = "#12131f"
 
+let blink_on = ref true
+
 let runs_of_row ?(cursor_x = -1) cells =
   let runs = ref [] in
   let cur_text = Buffer.create 64 in
@@ -644,7 +651,7 @@ let runs_of_row ?(cursor_x = -1) cells =
     let fg = color_of c.fg_tag c.fg default_fg in
     let bg = color_of c.bg_tag c.bg default_bg in
     let fg, bg, inv =
-      if x = cursor_x then bg, fg, true else fg, bg, false in
+      if x = cursor_x && !blink_on then bg, fg, true else fg, bg, false in
     let key = Printf.sprintf "%s|%s|%d|%b" fg bg c.attrs inv in
     if key <> !cur_key then begin flush (); cur_key := key end;
     Buffer.add_string cur_text c.text
@@ -826,3 +833,10 @@ let update model action =
 let create backend =
   latest_model := Some initial;
   Lui_app.create backend initial update view
+
+let inject_input_debug bytes =
+  match !latest_model with
+  | Some m ->
+    Printf.eprintf "inject write len=%d\n%!" (String.length bytes);
+    ignore (write_to_focused m (Bytes.of_string bytes))
+  | None -> Printf.eprintf "inject: no model\n%!"
