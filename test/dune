@@ -1,0 +1,11 @@
+(executable
+ (name test_term)
+ (modules test_term)
+ (libraries mlterm unix)
+ (link_flags -ccopt -L../../lib -cclib -lghostty-vt))
+
+(executable
+ (name test_pty)
+ (modules test_pty)
+ (libraries mlterm str unix)
+ (link_flags -ccopt -L../../lib -cclib -lghostty-vt))

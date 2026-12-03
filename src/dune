@@ -19,7 +19,9 @@
   lui.text
   lui.sdl3
   lui.resource
+  mlterm
   ocaml-signal
   unix)
  (preprocess (pps lui.ppx))
+ (link_flags -ccopt -L../../lib -cclib -lghostty-vt -ccopt "-Wl,-rpath,@executable_path/../lib")
  (enabled_if (= %{system} macosx)))

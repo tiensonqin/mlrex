@@ -1,0 +1,6 @@
+(library
+ (name mlterm)
+ (modules mlterm mlpty)
+ (foreign_stubs
+  (language c)
+  (names mlterm_stubs mlpty_stubs)))
