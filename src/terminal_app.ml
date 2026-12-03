@@ -36,12 +36,15 @@ let kill_pane id =
     (try Mlterm.Pty.close rt.fd with _ -> ());
     Hashtbl.remove registry id
 
+let anim_debug = Sys.getenv_opt "MLREX_DEBUG_ANIM" <> None
+
 (* ---------- pure model ---------- *)
 
 type anim = {
   mutable cur : float;     (* current ratio, spring-integrated per frame *)
   mutable target : float;
   mutable vel : float;
+  mutable closing_pane : int;   (* pane id being animated closed, 0 = none *)
 }
 
 type node =
@@ -82,6 +85,7 @@ type action =
   | Close_pane
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
   | Focus_pane of int
+  | Collapse_now of int
   | Dead
   | Dropped of string
   | Badge of string
@@ -127,6 +131,17 @@ let map_leaf target f node =
   in
   go node
 
+(* Find the parent split of a leaf: its anim and whether the leaf is
+   the first child. *)
+let rec find_parent target = function
+  | Leaf _ -> None
+  | Split (_, anim, Leaf a, _) when a = target -> Some (anim, true)
+  | Split (_, anim, _, Leaf b) when b = target -> Some (anim, false)
+  | Split (_, _, a, b) ->
+    (match find_parent target a with
+     | Some _ as r -> r
+     | None -> find_parent target b)
+
 (* Remove a leaf; collapses its parent split to the sibling. *)
 let remove_leaf target node =
   let rec go = function
@@ -157,7 +172,7 @@ let split_at_focus horizontal m =
   ignore (spawn_pane id 80 24);
   let root =
     map_leaf t.focus
-      (fun () -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0 }, Leaf t.focus, Leaf id))
+      (fun () -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0 }, Leaf t.focus, Leaf id))
       t.root
   in
   let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id } else x) m.tabs in
@@ -270,7 +285,26 @@ let update_inner model action =
   | Close_pane ->
     let t = active_tab model in
     if pane_count t.root <= 1 then close_active_tab model
-    else close_focused_pane model
+    else begin
+      (* animate the close: the split collapses toward the surviving
+         sibling; the tree removal happens when the spring settles *)
+      match find_parent t.focus t.root with
+      | Some (anim, is_first) ->
+        anim.closing_pane <- t.focus;
+        anim.target <- (if is_first then 0.0 else 1.0);
+        model
+      | None -> close_focused_pane model
+    end
+  | Collapse_now id ->
+    if anim_debug then Printf.eprintf "collapse_now %d\n%!" id;
+    kill_pane id;
+    let t = active_tab model in
+    (match remove_leaf id t.root with
+     | None -> model
+     | Some root ->
+       let focus = if t.focus = id then first_pane root else t.focus in
+       let tabs = List.mapi (fun i x -> if i = model.active then { x with root; focus } else x) model.tabs in
+       { model with tabs; version = model.version + 1 })
   | Focus_dir _ -> model   (* TODO: tree navigation *)
   | Focus_pane id ->
     let t = active_tab model in
@@ -333,6 +367,25 @@ let sync_sizes () =
 
 let latest_model : model option ref = ref None
 
+let pending_collapse : int option ref = ref None
+
+let take_pending_collapse () =
+  let v = !pending_collapse in
+  pending_collapse := None;
+  v
+
+let any_animating () =
+  match !latest_model with
+  | None -> false
+  | Some m ->
+    List.exists (fun (t : tab) ->
+      let rec go = function
+        | Leaf _ -> false
+        | Split (_, anim, a, b) ->
+          anim.cur <> anim.target || anim.vel <> 0.0 || go a || go b
+      in
+      go t.root) m.tabs
+
 (* critically-damped-ish spring: response ~0.28s, damping 0.8 — the
    mlrex motion signature. Stepped at the frame rate the driver already
    runs at. *)
@@ -342,9 +395,14 @@ let spring_tick dt anim =
     let accel = stiffness *. (anim.target -. anim.cur) -. damping *. anim.vel in
     anim.vel <- anim.vel +. accel *. dt;
     anim.cur <- anim.cur +. anim.vel *. dt;
-    if Float.abs (anim.target -. anim.cur) < 0.001 && Float.abs anim.vel < 0.01 then begin
+    if Float.abs (anim.target -. anim.cur) < 0.004 && Float.abs anim.vel < 0.05 then begin
       anim.cur <- anim.target;
-      anim.vel <- 0.0
+      anim.vel <- 0.0;
+      if anim.closing_pane <> 0 then begin
+        if anim_debug then Printf.eprintf "settle: collapse pane %d\n%!" anim.closing_pane;
+        pending_collapse := Some anim.closing_pane;
+        anim.closing_pane <- 0
+      end
     end;
     true   (* still or was animating: caller must redraw *)
   end else false
@@ -354,6 +412,8 @@ let tick_node_animations dt node =
   let rec go = function
     | Leaf _ -> ()
     | Split (_, anim, a, b) ->
+      if anim_debug && (anim.cur <> anim.target || anim.vel <> 0.0) then
+        Printf.eprintf "anim cur=%.4f target=%.2f vel=%.4f dt=%.4f closing=%d\n%!" anim.cur anim.target anim.vel dt anim.closing_pane;
       if spring_tick dt anim then dirty := true;
       go a; go b
   in

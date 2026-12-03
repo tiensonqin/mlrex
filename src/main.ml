@@ -1019,6 +1019,11 @@ let () =
     (* Terminal pump: drain the shell's output into the ghostty model,
        then nudge the app so reactive rows re-render. *)
     let pumped = Terminal_app.pump_global () in
+    (match Terminal_app.take_pending_collapse () with
+     | Some pid ->
+       Multi.iter windows (fun s ->
+         ignore (Lui_app.send s.driver.app (Terminal_app.Collapse_now pid)))
+     | None -> ());
     if pumped > 0 then
       Multi.iter windows (fun s ->
         ignore (Lui_app.send s.driver.app (Terminal_app.Pumped pumped)));
@@ -1083,6 +1088,7 @@ let () =
        let n = List.length (String.split_on_char ',' script) in
        if (!iter_no - 10) / 20 < n then wait_ms := Float.min !wait_ms 100.
      | None -> ());
+    if Terminal_app.any_animating () then wait_ms := Float.min !wait_ms 16.;
     if not !headless && continue () then begin
       Lui_metal.set_sdl_waiting true;
       let received =
