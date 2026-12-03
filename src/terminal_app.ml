@@ -17,6 +17,8 @@ type pane_rt = {
   pid : int;
   mutable alive : bool;
   mutable title : string;
+  mutable gesture : nativeint;      (* lazy gesture bundle, 0n until first press *)
+  mutable sel : (int * int * int * int) option;  (* normalized selection sx,sy,ex,ey *)
 }
 
 let registry : (int, pane_rt) Hashtbl.t = Hashtbl.create 8
@@ -49,7 +51,7 @@ let () = ensure_shell_integration ()
 let spawn_pane id cols rows =
   let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
   let fd, pid = Mlterm.Pty.spawn ~shell ~cols ~rows in
-  let rt = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true; title = "" } in
+  let rt = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true; title = ""; gesture = 0n; sel = None } in
   Hashtbl.replace registry id rt;
   rt
 
@@ -353,6 +355,7 @@ let fuzzy_match query name =
 
 let pane_rects : (int, int * int * int * int) Hashtbl.t = Hashtbl.create 8  (* id -> x,y,w,h *)
 let mouse_xy = ref (0.0, 0.0)
+let sel_active_pane = ref (-1)
 
 let pane_at x y =
   let xi, yi = int_of_float x, int_of_float y in
@@ -842,6 +845,50 @@ let row_view cells cell_h cursor_x =
          ~font_family:"Menlo" ~font_size:"13" ~white_space:`pre_wrap [])
        runs)
 
+(* pixel position inside the pane's text grid -> viewport cell *)
+let cell_at_pixel pane_id x y =
+  match Hashtbl.find_opt pane_rects pane_id with
+  | None -> None
+  | Some (px, py, _w, _h) ->
+    (* card chrome: margin 6 + border 1 + padding 9 on each side *)
+    let tx = float (px + 16) and ty = float (py + 16) in
+    let col = int_of_float ((x -. tx) /. cell_w) in
+    let row = int_of_float ((y -. ty) /. float cell_h_px) in
+    if col < 0 || row < 0 then None else Some (col, row)
+
+let norm_sel (sx, sy, ex, ey) =
+  if (sy, sx) <= (ey, ex) then (sx, sy, ex, ey) else (ex, ey, sx, sy)
+
+let apply_sel rt b =
+  rt.sel <- (match Mlterm.decode_selection b with
+    | Some (sx, sy, ex, ey) -> Some (norm_sel (sx, sy, ex, ey))
+    | None -> None)
+
+(* window-level drag tracking: pointer moves anywhere in the window keep
+   extending the selection of the pane where the press started (matching
+   how real terminals capture drags). called from the window driver. *)
+let sel_drag_window x y =
+  let pid = !sel_active_pane in
+  if pid >= 0 then
+    match Hashtbl.find_opt registry pid with
+    | Some rt when rt.gesture <> 0n ->
+      (match cell_at_pixel pid x y with
+       | Some (col, row) ->
+         let refb = Mlterm.grid_ref_raw rt.term ~x:col ~y:row in
+         if Bytes.length refb = 24 then begin
+           let cols, rows = Mlterm.size rt.term in
+           apply_sel rt (Mlterm.drag_raw rt.gesture rt.term refb x y cols 8 0 (rows * cell_h_px));
+           true
+         end else false
+       | None -> false)
+    | _ -> false
+  else false
+
+let sel_release_window () =
+  let pid = !sel_active_pane in
+  sel_active_pane := -1;
+  pid >= 0
+
 let pane_view send pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
@@ -859,7 +906,19 @@ let pane_view send pane_id focused =
       ~border_color:(if focused then "#3d4266" else card_border)
       ~border_width:1
       ~padding:9
-      ~on_pointer_down:(fun _ -> ignore (send (Focus_pane pane_id)))
+      ~on_pointer_down:(fun d ->
+        ignore (send (Focus_pane pane_id));
+        if rt.gesture = 0n then rt.gesture <- Mlterm.gesture_create ();
+        (match cell_at_pixel pane_id d.x d.y with
+         | Some (col, row) ->
+           let refb = Mlterm.grid_ref_raw rt.term ~x:col ~y:row in
+           if Bytes.length refb = 24 then begin
+             sel_active_pane := pane_id;
+             let ns = Int64.of_float (Unix.gettimeofday () *. 1e9) in
+             apply_sel rt (Mlterm.press_raw rt.gesture rt.term refb d.x d.y ns);
+             ignore (send (Pumped 1))
+           end
+         | None -> ()))
       rows
 
 (* The split tree lays out recursively: each split is a row or column
