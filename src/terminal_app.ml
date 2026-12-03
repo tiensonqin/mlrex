@@ -202,12 +202,20 @@ let view _ctx model_s send : t =
     [ reactive
         (fun m ->
            let cx, cy = Mlterm.cursor m.pane.term in
-           let rows = List.init m.rows (fun y ->
+           let _cols, nrows = Mlterm.size m.pane.term in
+           let rows = List.init nrows (fun y ->
              let cells = Mlterm.row m.pane.term y in
              row_view cells y m.cell_h (if y = cy then cx else -1))
            in
            column ~grow:1. rows)
         model_s ]
+
+(* Window pixel size, written by the driver on resize events. *)
+let window_px = ref (900, 600)
+
+(* Menlo 13 cell metrics: measured advance/line-height in logical px. *)
+let cell_w_px = 8
+let cell_h_px = 17
 
 (* [pump_global] is what the window driver calls once per frame: drains
    every live pane's PTY into its terminal model. Returns total bytes so
@@ -218,6 +226,17 @@ let pump_global () =
   | Some p ->
     if not p.alive then 0
     else begin
+      (* track the window size: resize terminal + pty when it changes *)
+      let wx, wy = !window_px in
+      if wx > 0 && wy > 0 then begin
+        let cols, rows = Mlterm.size p.term in
+        let want_cols = max 20 ((wx - 8) / cell_w_px)
+        and want_rows = max 4 ((wy - 8) / cell_h_px) in
+        if want_cols <> cols || want_rows <> rows then begin
+          Mlterm.resize p.term ~cols:want_cols ~rows:want_rows ~cw:cell_w_px ~ch:cell_h_px;
+          Mlterm.Pty.resize p.fd ~cols:want_cols ~rows:want_rows
+        end
+      end;
       let data = Mlterm.Pty.read p.fd 65536 in
       if String.length data > 0 then begin
         Mlterm.write p.term (Bytes.of_string data);

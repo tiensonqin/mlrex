@@ -63,7 +63,9 @@ let input_of_event e =
   let open Input in
   match (Sdl.Event.value e).kind with
   | Sdl.Event.Quit -> Some Quit_input
-  | Window (Resized, w, h) -> Some (Resize (w, h))
+  | Window (Resized, w, h) ->
+    Terminal_app.window_px := (w, h);
+    Some (Resize (w, h))
   | Window (Close_requested, _, _) -> Some Quit_input
   | Key_down key -> Some (Key_down (Input.key_of_sdl_scancode key.scancode,
                                    mods_of_keymod key.keymod, key.repeat))
