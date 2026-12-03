@@ -389,6 +389,14 @@ let rec update_inner model action =
     (* meta (cmd) drives the app's own commands; everything else is shell input *)
     if mods.meta then begin
       match name with
+      | "c" ->
+        (* copy the focused pane's selection, if any *)
+        (match active_pane_rt model with
+         | Some rt when rt.sel <> None ->
+           let txt = Mlterm.format_selection rt.term in
+           if txt <> "" then ignore (Lui_shell.clipboard_write txt);
+           model
+         | _ -> model)
       | "p" -> if mods.shift then { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 } else model
       | "t" -> if mods.shift then update_inner model Undo_close else new_tab model
       | "w" -> close_active_tab model
