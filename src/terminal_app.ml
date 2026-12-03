@@ -444,25 +444,26 @@ let strip_view m send =
     text ~value:label
       ~foreground:(if cur then "#e4e6ee" else "#7a7d94")
       ~background:(if cur then "#2a2b3d" else "#202130")
-      ~font_size:"12" ~padding_horizontal:10 ~padding_vertical:4
+      ~font_size:"12" ~padding_horizontal:10 ~white_space:`nowrap
       ~on_press:(fun () -> ignore (send (Select_tab i)))
       [])
     m.tabs
   in
   let new_btn =
     text ~value:"+" ~foreground:"#7a7d94" ~background:"#202130" ~font_size:"12"
-      ~padding_horizontal:8 ~padding_vertical:4
+      ~padding_horizontal:8 ~white_space:`nowrap
       ~on_press:(fun () -> ignore (send New_tab)) []
   in
   row ~background:"#1e1f2e" ~height:24 (tabs @ [ new_btn ])
 
 let view _ctx model_s send : t =
   column ~grow:1. ~background:default_bg
-    [ strip_view (Lui_elements.get model_s) send;
-      reactive
+    [ reactive
         (fun m ->
            let t = active_tab m in
-           node_view t.focus t.root)
+           column ~grow:1.
+             [ strip_view m send;
+               node_view t.focus t.root ])
         model_s ]
 
 let update model action =

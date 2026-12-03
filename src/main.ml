@@ -926,7 +926,7 @@ let () =
 
 let setup_shell () =
   Lui_shell.set_app_name "lui_window";
-  ignore (Lui_shell.set_window_title "lui_window — native demo");
+  ignore (Lui_shell.set_window_title "mlrex");
   let item = Lui_shell.status_item_create ~tag:1 () in
   Lui_shell.status_item_set_title item "LUI";
   let spec label id =
@@ -1027,6 +1027,28 @@ let () =
        matching where a real SDL drop would land. Multi-window runs
        additionally route a Tab into the LAST window — a deterministic
        input that proves per-window routing and diverges its scene. *)
+    (match Sys.getenv_opt "MLREX_SCRIPT" with
+     | Some script when !iter_no >= 10 && !iter_no mod 20 = 10 ->
+       let actions = String.split_on_char ',' script in
+       let idx = (!iter_no - 10) / 20 in
+       if idx < List.length actions then begin
+         let act = match List.nth actions idx with
+           | "newtab" -> Some Terminal_app.New_tab
+           | "closetab" -> Some Terminal_app.Close_tab
+           | "split" -> Some Terminal_app.Split_right
+           | "splitdown" -> Some Terminal_app.Split_down
+           | "nexttab" -> Some Terminal_app.Next_tab
+           | "closepane" -> Some Terminal_app.Close_pane
+           | _ -> None
+         in
+         match act with
+         | Some a ->
+           (match Multi.first windows with
+            | Some st -> ignore (Lui_app.send st.driver.app a)
+            | None -> ())
+         | None -> ()
+       end
+     | _ -> ());
     if !headless && !iter_no = 1 then begin
       (match Multi.first windows with
        | Some s -> inject_drops s
@@ -1055,6 +1077,12 @@ let () =
                ~host_wants_frame:false
                ~now_ms));
     incr iter_no;
+    (* keep the loop turning while scripted test actions remain *)
+    (match Sys.getenv_opt "MLREX_SCRIPT" with
+     | Some script ->
+       let n = List.length (String.split_on_char ',' script) in
+       if (!iter_no - 10) / 20 < n then wait_ms := Float.min !wait_ms 100.
+     | None -> ());
     if not !headless && continue () then begin
       Lui_metal.set_sdl_waiting true;
       let received =
