@@ -1,6 +1,6 @@
 (executable
  (name main)
- (modules main lui_window_text demo_app terminal_app)
+ (modules main lui_window_text demo_app terminal_app mlwin)
  (libraries
   lui.window
     lui
@@ -23,5 +23,6 @@
   ocaml-signal
   unix)
  (preprocess (pps lui.ppx))
- (link_flags -ccopt -L../../lib -cclib -lghostty-vt -ccopt "-Wl,-rpath,@executable_path/../lib")
+ (foreign_stubs (language c) (names mlwin_stubs))
+ (link_flags -ccopt -L../../lib -cclib -lghostty-vt -cclib -lobjc -ccopt "-Wl,-rpath,@executable_path/../lib")
  (enabled_if (= %{system} macosx)))

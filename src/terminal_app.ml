@@ -754,17 +754,23 @@ let rec node_view send focus_id = function
       column ~grow:1.
         [ row ~grow:r [ va ]; divider; row ~grow:(1.0 -. r) [ vb ] ]
 
+let strip_drag : (float * float * float * float) option ref = ref None
+
 (* Tab strip: a row of tab buttons. *)
 let strip_view m send : t =
   let tabs = List.mapi (fun i (t : tab) ->
     let cur = i = m.active in
     let label =
-      let pane_title =
-        match Hashtbl.find_opt registry t.focus with
-        | Some rt when rt.title <> "" -> rt.title
-        | _ -> t.title
-      in
-      pane_title
+      match Hashtbl.find_opt registry t.focus with
+      | Some rt when rt.title <> "" -> rt.title
+      | Some rt ->
+        (match Mlterm.pwd rt.term with
+         | "" -> t.title
+         | p ->
+           (match String.rindex_opt p '/' with
+            | Some i when i < String.length p - 1 -> String.sub p (i + 1) (String.length p - i - 1)
+            | _ -> p))
+      | _ -> t.title
     in
     (* Rex-style pill: fixed width, truncate, close always visible but dim *)
     [ row ~cross:`center ~width:148 ~height:26
@@ -787,7 +793,24 @@ let strip_view m send : t =
       ~padding_horizontal:9 ~padding_vertical:2 ~white_space:`nowrap
       ~on_press:(fun () -> ignore (send New_tab)) []
   in
+  (* strip doubles as the window drag lane (unified titlebar): track the
+     pointer in screen coordinates so the window follows exactly *)
+  let strip_drag_state = strip_drag in
+  let down (_ : pointer_detail) =
+    let mx, my = Mlwin.mouse_screen () in
+    let fx, fy, _, _ = Mlwin.frame () in
+    strip_drag_state := Some (mx, my, fx, fy)
+  in
+  let move (_ : pointer_detail) =
+    match !strip_drag_state with
+    | Some (mx0, my0, fx0, fy0) ->
+      let mx, my = Mlwin.mouse_screen () in
+      Mlwin.move_window (fx0 +. (mx -. mx0)) (fy0 +. (my -. my0))
+    | None -> ()
+  in
+  let up (_ : pointer_detail) = strip_drag := None in
   row ~height:34 ~cross:`center ~padding_horizontal:4
+    ~on_pointer_down:down ~on_pointer_move:move ~on_pointer_up:up
     ([ row ~width:70 [] ] @ tabs @ [ new_btn ])
 
 let palette_view m send : t list =
@@ -800,11 +823,11 @@ let palette_view m send : t list =
         ~corner_radius:5
         ~on_pointer_down:(fun _ -> ignore (send (Palette_run c.cmd_tag)))
         [ text ~value:c.cmd_name ~foreground:"#e8eaf2" ~font_size:"13" ~grow:1. [];
-          text ~value:c.cmd_hint ~foreground:"#6a6d84" ~font_size:"11" [] ])
+          text ~value:c.cmd_hint ~foreground:"#6a6d84" ~font_size:"11" ~white_space:`nowrap [] ])
       matches
     in
     [ row ~grow:1. ~main:`center
-        [ column ~width:420 ~margin_top:60
+        [ column ~width:420 ~margin_top:60 ~max_height:400
             ~background:"#1e2033" ~corner_radius:10 ~border_width:1 ~border_color:"#3d4266"
             ~padding:6
             ([ row ~padding_horizontal:10 ~padding_vertical:6

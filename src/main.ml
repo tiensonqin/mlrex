@@ -1093,6 +1093,7 @@ let () =
                ~host_wants_frame:false
                ~now_ms));
     incr iter_no;
+    if !iter_no = 2 then Mlwin.unify ();
     (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
      if phase <> !blink_phase then begin
        blink_phase := phase;
