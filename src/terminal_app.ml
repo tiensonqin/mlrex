@@ -549,6 +549,9 @@ let color_of tag v fallback =
 
 let default_fg = "#d0d0d0"
 let default_bg = "#1a1b26"
+let desktop_bg = "#0d0e17"       (* deep space behind the cards *)
+let card_border = "#2e3048"
+let strip_bg = "#12131f"
 
 let runs_of_row ?(cursor_x = -1) cells =
   let runs = ref [] in
@@ -581,7 +584,24 @@ let row_view cells cell_h cursor_x =
          | fg :: _ -> fg, default_bg
          | [] -> default_fg, default_bg
        in
+       let attrs = match String.split_on_char '|' key with
+         | _ :: _ :: a :: _ -> (try int_of_string a with _ -> 0)
+         | _ -> 0
+       in
+       let bold = attrs land 1 <> 0 and italic = attrs land 2 <> 0 in
+       let underline = attrs land 4 <> 0 and inverse = attrs land 8 <> 0 in
+       let strike = attrs land 16 <> 0 and faint = attrs land 32 <> 0 in
+       let fg, bg = if inverse then bg, fg else fg, bg in
+       let fg = if faint then
+         (* dim toward the background *)
+         (try Scanf.sscanf fg "#%02x%02x%02x" (fun r g b ->
+            Printf.sprintf "#%02x%02x%02x" (r/2) (g/2) (b/2)) with _ -> fg)
+       else fg in
+       let deco = (if underline then "underline" else "") ^ (if strike then " line-through" else "") in
        text ~value:txt ~foreground:fg ~background:bg
+         ~font_weight:(if bold then 700 else 400)
+         ~font_style:(if italic then `italic else `normal)
+         ?text_decoration:(let d = String.trim deco in if d = "" then None else Some d)
          ~font_family:"Menlo" ~font_size:"13" ~white_space:`pre_wrap [])
        runs)
 
@@ -595,7 +615,12 @@ let pane_view send pane_id focused =
       let cells = Mlterm.row rt.term y in
       row_view cells cell_h_px (if y = cy && focused then cx else -1))
     in
-    column ~grow:1. ~background:(if focused then default_bg else "#161722")
+    column ~grow:1. ~margin:3
+      ~background:(if focused then default_bg else "#14151f")
+      ~corner_radius:8
+      ~border_color:(if focused then "#3d4266" else card_border)
+      ~border_width:1
+      ~padding:6
       ~on_pointer_down:(fun _ -> ignore (send (Focus_pane pane_id)))
       rows
 
@@ -627,13 +652,13 @@ let rec node_view send focus_id = function
       drag_state := None
     in
     let divider =
+      (* the cards' margins already separate visually: the drag lane is
+         a transparent strip in the gap *)
       if horizontal then
-        (* a row works as a vertical divider rect: empty container, and
-           unlike column it exposes on_pointer_move *)
-        row ~width:5 ~background:"#3a3b4d"
+        row ~width:2
           ~on_pointer_down:start_drag ~on_pointer_move:move_drag ~on_pointer_up:end_drag []
       else
-        row ~height:5 ~background:"#3a3b4d"
+        row ~height:2
           ~on_pointer_down:start_drag ~on_pointer_move:move_drag ~on_pointer_up:end_drag []
     in
     let r = Float.max 0.02 (Float.min 0.98 anim.cur) in
@@ -654,25 +679,35 @@ let strip_view m send =
         | Some rt when rt.title <> "" -> rt.title
         | _ -> t.title
       in
-      Printf.sprintf "%d %s" (i + 1) pane_title
+      pane_title
     in
-    text ~value:label
-      ~foreground:(if cur then "#e4e6ee" else "#7a7d94")
-      ~background:(if cur then "#2a2b3d" else "#202130")
-      ~font_size:"12" ~padding_horizontal:10 ~white_space:`nowrap
-      ~on_press:(fun () -> ignore (send (Select_tab i)))
-      [])
+    let close_btn =
+      if List.length m.tabs > 1 then
+        [ text ~value:"×" ~foreground:(if cur then "#8a8da3" else "#4a4d63")
+            ~font_size:"13" ~padding_horizontal:4
+            ~on_press:(fun () -> ignore (send Close_tab)) [] ]
+      else []
+    in
+    [ row ~cross:`center
+        ~background:(if cur then "#26284080" else "#00000000")
+        ~corner_radius:6 ~padding_horizontal:4 ~margin:2
+        ([ text ~value:label
+             ~foreground:(if cur then "#e4e6ee" else "#6a6d84")
+             ~font_size:"12" ~padding_horizontal:6 ~padding_vertical:3 ~white_space:`nowrap
+             ~on_press:(fun () -> ignore (send (Select_tab i))) [] ]
+         @ close_btn) ])
     m.tabs
   in
+  let tabs = List.flatten tabs in
   let new_btn =
-    text ~value:"+" ~foreground:"#7a7d94" ~background:"#202130" ~font_size:"12"
-      ~padding_horizontal:8 ~white_space:`nowrap
+    text ~value:"+" ~foreground:"#6a6d84" ~font_size:"14"
+      ~padding_horizontal:8 ~padding_vertical:2 ~white_space:`nowrap
       ~on_press:(fun () -> ignore (send New_tab)) []
   in
-  row ~background:"#1e1f2e" ~height:24 (tabs @ [ new_btn ])
+  row ~background:strip_bg ~height:30 ~cross:`center ~padding_horizontal:6 (tabs @ [ new_btn ])
 
 let view _ctx model_s send : t =
-  column ~grow:1. ~background:default_bg
+  column ~grow:1. ~background:desktop_bg
     [ reactive
         (fun m ->
            let t = active_tab m in
