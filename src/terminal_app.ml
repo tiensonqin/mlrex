@@ -1342,11 +1342,26 @@ let inset = card_margin + 1 + card_padding
 let header_height = 22
 let divider_width = 2
 
-let split_sizes extent ratio =
-  let space = max 0 (extent - divider_width) in
-  let ratio = Float.max 0.02 (Float.min 0.98 ratio) in
-  let first = Float.to_int (Float.round (float space *. ratio)) in
-  first, space - first
+let closing_extent extent (anim : anim) ratio =
+  let remaining = if anim.target = 0. then ratio else 1. -. ratio in
+  Float.to_int (Float.round (float extent *. Float.max 0. (Float.min 1. remaining)))
+
+let split_sizes extent anim ratio =
+  let extent = max 0 extent in
+  if anim.closing_pane <> 0 then begin
+    (* The disappearing pane and its divider share the last few pixels.
+       At the endpoint the sibling already fills the unsplit bounds. *)
+    let remaining = closing_extent extent anim ratio in
+    let divider = min divider_width remaining in
+    if anim.target = 0. then remaining - divider, divider, extent - remaining
+    else extent - remaining, divider, remaining - divider
+  end else begin
+    let divider = min divider_width extent in
+    let space = extent - divider in
+    let ratio = Float.max 0.02 (Float.min 0.98 ratio) in
+    let first = Float.to_int (Float.round (float space *. ratio)) in
+    first, divider, space - first
+  end
 
 (* Invert the rendered run boundaries for hit testing, including fractional
    advances. E.g. the second CJK glyph in "aa猫犬Z" starts at x=47, not 48. *)
@@ -1407,21 +1422,21 @@ let compute_rects ?(zoomed_pane = 0) node =
       let ratio = anim.cur in
       anim.px_extent <- (if horizontal then w else h);
       (if horizontal then begin
-        let w1, w2 = split_sizes w ratio in
-        let target1, target2 = split_sizes target_w anim.target in
+        let w1, divider, w2 = split_sizes w anim ratio in
+        let target1, _, target2 = split_sizes target_w anim anim.target in
         divider_lanes := { div_anim = anim; div_horiz = true;
                            div_x = x + w1 - 5; div_y = y; div_w = 11; div_h = h;
                            div_origin = x; div_extent = w } :: !divider_lanes;
         go x y w1 h target1 target_h a;
-        go (x + w1 + divider_width) y w2 h target2 target_h b
+        go (x + w1 + divider) y w2 h target2 target_h b
       end else begin
-        let h1, h2 = split_sizes h ratio in
-        let target1, target2 = split_sizes target_h anim.target in
+        let h1, divider, h2 = split_sizes h anim ratio in
+        let target1, _, target2 = split_sizes target_h anim anim.target in
         divider_lanes := { div_anim = anim; div_horiz = false;
                            div_x = x; div_y = y + h1 - 5; div_w = w; div_h = 11;
                            div_origin = y; div_extent = h } :: !divider_lanes;
         go x y w h1 target_w target1 a;
-        go x (y + h1 + divider_width) w h2 target_w target2 b
+        go x (y + h1 + divider) w h2 target_w target2 b
       end);
       if anim.closing_pane <> 0 then Hashtbl.remove pane_sizes anim.closing_pane
   in
@@ -1524,7 +1539,11 @@ let spring_tick dt anim collapse =
     and c = cos (omega *. dt) and s = sin (omega *. dt) /. omega in
     anim.cur <- anim.target +. envelope *. (x *. c +. (v +. decay *. x) *. s);
     anim.vel <- envelope *. (v *. c -. (decay *. v +. 180. *. x) *. s);
-    if Float.abs (anim.target -. anim.cur) < 0.004 && Float.abs anim.vel < 0.05 then begin
+    let settled =
+      if anim.closing_pane <> 0 && anim.px_extent > 0 then
+        closing_extent anim.px_extent anim anim.cur = 0
+      else Float.abs (anim.target -. anim.cur) < 0.004 && Float.abs anim.vel < 0.05 in
+    if settled then begin
       anim.cur <- anim.target;
       anim.vel <- 0.0;
       if anim.closing_pane <> 0 then begin
@@ -2272,6 +2291,10 @@ let with_shadow value child = custom (fun ctx parent ->
   let node = mount ctx ?parent child in
   Lui_ui.string_property ctx node Shadow value; node)
 
+let clip_overflow child = custom (fun ctx parent ->
+  let node = mount ctx ?parent child in
+  Lui_ui.string_property ctx node Overflow "hidden"; node)
+
 (* One-point keylines on small window silhouettes, independent of shell font
    and symbol-font fallback. Keep the square highlight inside the input slot:
    the air between adjacent buttons is not a dead zone for pointer input. *)
@@ -2361,10 +2384,7 @@ let pane_view _send ~font_size ~find ~marked ?(zoomed = false) ?(floating=false)
         text ~value:(pane_title rt) ~width:(max 0 (inner - 12 - List.length controls * button_w))
           ~font_size:"11" ~foreground:(muted ()) ~truncate:true ~white_space:`nowrap []] @ controls)
     in
-    let body = custom (fun ctx parent ->
-      let node = mount ctx ?parent (column ~accessibility_identifier:(id "grid") ~grow:1. rows) in
-      Lui_ui.string_property ctx node Overflow "hidden";
-      node) in
+    let body = column ~accessibility_identifier:(id "grid") ~grow:1. rows |> clip_overflow in
     let body = if marked = "" || not focused || not rt.alive ||
                   cursor_row < 0 || cursor_row >= nrows then body else
       let x = cell_boundary cell_w cx in
@@ -2394,23 +2414,24 @@ let rec node_view send ~font_size ~find ~marked ~landing ~w ~h focus_id = functi
   | Leaf id when landing=Some id -> column ~grow:1. []
   | Leaf id -> pane_view send ~font_size ~find ~marked id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
-    let first, second = split_sizes (if horizontal then w else h) anim.cur in
-    let child extent = node_view send ~font_size ~find ~marked ~landing ~w:(if horizontal then extent else w)
-      ~h:(if horizontal then h else extent) focus_id in
+    let first, divider_size, second = split_sizes (if horizontal then w else h) anim anim.cur in
+    let child extent branch =
+      let view = node_view send ~font_size ~find ~marked ~landing ~w:(if horizontal then extent else w)
+        ~h:(if horizontal then h else extent) focus_id branch in
+      let slot = if horizontal then column ~width:extent [view] else column ~height:extent [view] in
+      match branch with
+      | Leaf id when id = anim.closing_pane -> clip_overflow slot
+      | _ -> slot in
     let va = child first a and vb = child second b in
-    let active = match !hover_lane with Some a -> a == anim | None -> false in
+    let active = anim.closing_pane = 0 && Option.exists (fun a -> a == anim) !hover_lane in
     let divider =
-      if horizontal then column ~width:divider_width ~main:`center
+      if horizontal then column ~width:divider_size ~main:`center
         (if active then [row ~height:36 ~background:"#6878ae" ~corner_radius:1 []] else [])
-      else row ~height:divider_width ~main:`center
+      else row ~height:divider_size ~main:`center
         (if active then [row ~width:36 ~background:"#6878ae" ~corner_radius:1 []] else [])
     in
-    if horizontal then
-      row ~grow:1.
-        [ column ~width:first [ va ]; divider; column ~width:second [ vb ] ]
-    else
-      column ~grow:1.
-        [ column ~height:first [ va ]; divider; column ~height:second [ vb ] ]
+    if horizontal then row ~grow:1. [va; divider; vb]
+    else column ~grow:1. [va; divider; vb]
 
 (* Tab strip: a row of tab buttons. *)
 let strip_view m _send : t =

@@ -5,6 +5,8 @@
 New splits grow in from the requested edge. The pane viewport follows the
 divider, while the terminal gets the destination rows and columns once per
 layout change. Direct mouse drags continue to resize the PTY as they move.
+When closing a split, the divider disappears as the pane reaches the edge.
+The surviving terminal uses the full destination size during that motion.
 After eight idle seconds the cursor stays visible and Metal releases spare
 drawables. Input and shell output resume blinking. Hidden and minimized
 windows release spare drawables and paint again when restored.

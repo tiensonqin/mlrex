@@ -33,6 +33,22 @@ def opening_split():
     assert len(rows) == 3 and rows[0] == rows[1] == rows[2], rows
 
 
+def closing_split(action, axis):
+    with tempfile.TemporaryDirectory() as tmp, server(Path(tmp)):
+        actions = [action, *(["idle"] * 33), "closepane", *(["inspect"] * 47)]
+        p = subprocess.run([APP, "--headless", "110", "--width", "1188", "--height", "888"],
+                           cwd=tmp, env=dict(env(Path(tmp), actions), MLREX_SCRIPT_STEP="1"),
+                           capture_output=True, text=True, timeout=30, check=True)
+    snapshots = p.stdout.split("inspect active=")[1:]
+    extents = [float(re.search(r"^rect pane-1-grid (.*)$", view, re.M)[1].split()[axis])
+               for view in snapshots]
+    finished = next(i for i, view in enumerate(snapshots) if "rect pane-2-grid" not in view)
+    assert finished >= 3, (action, extents)
+    assert extents[finished - 3] < extents[finished - 1], (action, extents)
+    assert 0 <= extents[finished] - extents[finished - 1] <= 4, (action, extents)
+    assert extents[finished:] == [extents[finished]] * (len(extents) - finished), (action, extents)
+
+
 if __name__ == "__main__":
     a, b = trajectory(60), trajectory(120)
     # Debug samples precede integration: index zero is the initial split.
@@ -42,3 +58,6 @@ if __name__ == "__main__":
     print(f"OK: 60/120 Hz synthetic spring: {len(a)}/{len(b)} steps; same path at equal times")
     opening_split()
     print("OK: the new viewport grows from the edge at its final PTY row count")
+    for action, axis in [("split", 2), ("splitleft", 2), ("splitdown", 3), ("splitup", 3)]:
+        closing_split(action, axis)
+    print("OK: closes reach the edge without stalling or jumping in all four directions")

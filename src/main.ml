@@ -535,8 +535,10 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      if d.spring_time <> None && d.display_link && shown then
        Option.iter (fun metal -> ignore (Lui_metal.request_frame_tick metal)) d.metal;
      (* Many socket packets can arrive between refreshes. Publish their
-        final viewport together with the spring sample, exactly once. *)
-     if changed || d.content_dirty then ignore (Lui_app.send d.app (Terminal_app.Pumped 1));
+        final viewport together with the spring sample, exactly once.
+        Collapse_now already publishes the final model. *)
+     if collapsed = [] && (changed || d.content_dirty) then
+       ignore (Lui_app.send d.app (Terminal_app.Pumped 1));
      d.content_dirty <- false;
      ignore (Lui_app.flush d.app);
      apply_actions s (Ui.store_changed s.ui store);
