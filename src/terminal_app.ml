@@ -1618,6 +1618,7 @@ let subtle () = tone "#6a6d84" "#636877"
 let panel () = tone "#1e2033" "#f6f7fb"
 let accent_bg () = tone "#2e3252" "#d7ddef"
 let focus_border () = tone "#3d4266" "#8c97bb"
+let control_hover_bg () = tone "#ffffff18" "#27293814"
 
 let blink_on = ref true
 
@@ -1801,7 +1802,6 @@ let pill_gap = 4
 let close_width = 21
 let plus_width = 30
 let page_button_width = 20
-let hover_tab = ref (-1)
 
 type pill = { index : int; left : int; width : int; label : string; activity : bool }
 type strip = { pills : pill list; after : int; page : (int * int) option }
@@ -1927,9 +1927,21 @@ let win_wheel dx dy mods =
         [Pumped 1]
       end else [])
 
-let pill_at x y =
+let pill_at strip x y =
   if y < 4. || y >= strip_h -. 4. then None else
-  List.find_opt (fun (p : pill) -> x >= float p.left && x < float (p.left + p.width)) (current_strip ()).pills
+  List.find_opt (fun (p : pill) -> x >= float p.left && x < float (p.left + p.width)) strip.pills
+
+let over_close (p : pill) x = x >= float (p.left + p.width - close_width)
+let paging_width strip = if strip.page = None then 0 else 2 * page_button_width
+let over_plus strip x =
+  let dx = int_of_float x - strip.after - paging_width strip in
+  dx >= 0 && dx < plus_width
+
+let strip_hover strip x y =
+  if y < 0. || y >= strip_h then -1, `None else
+  match pill_at strip x y with
+  | Some p -> p.index, (if over_close p x then `Close else `None)
+  | None -> -1, (if over_plus strip x then `Plus else `None)
 
 (* what is currently being dragged at window level *)
 type win_drag =
@@ -1943,9 +1955,13 @@ let win_drag = ref Wd_none
 
 let hover_header = ref (-1)
 let hover_control = ref (-1)
+let hover_capsule = ref (-1)
 let hover_lane : anim option ref = ref None
-let tiled_actions = [| "⧉", Float_pane; "◫", Split_right; "⊟", Split_down; "⛶", Zoom_toggle; "×", Close_pane |]
-let float_actions = [| "▤", Dock_pane; "−", Minimize_pane; "×", Close_pane |]
+type chrome_icon = [ `Close | `Dock | `Float | `Minimize | `Plus | `Split_down | `Split_right | `Zoom ]
+let tiled_actions : (chrome_icon * action) array =
+  [| `Float, Float_pane; `Split_right, Split_right; `Split_down, Split_down;
+     `Zoom, Zoom_toggle; `Close, Close_pane |]
+let float_actions = [| `Dock, Dock_pane; `Minimize, Minimize_pane; `Close, Close_pane |]
 let is_floating id = List.exists (fun s -> s.id=id && s.kind=Free) !panel_surfaces
 let header_actions id = if is_floating id then float_actions else tiled_actions
 let control_width w actions = max 0 (min 21 ((w - 2 * inset - 12) / Array.length actions))
@@ -2006,23 +2022,22 @@ let set_cursor shape =
 let center (p : pill) = float p.left +. float p.width /. 2.
 
 let strip_press x y =
-  match pill_at x y with
+  let strip = current_strip () in
+  match pill_at strip x y with
   | Some p ->
-    if x >= float (p.left + p.width - close_width) then
+    if over_close p x then
       [Close_tab_at p.index]
     else begin
       win_drag := Wd_tab (p.index, center p -. x);
       [Select_tab p.index]
     end
   | None ->
-    let strip = current_strip () in
     let dx = int_of_float x - strip.after in
-    let controls = if strip.page = None then 0 else 2 * page_button_width in
-    if dx >= 0 && dx < controls then begin
+    if dx >= 0 && dx < paging_width strip then begin
       match strip.page with
       | Some (prev, next) -> [Select_tab (if dx < page_button_width then prev else next)]
       | None -> []
-    end else if dx >= controls && dx < controls + plus_width then [ New_tab ]
+    end else if over_plus strip x then [ New_tab ]
     else begin
       let mx, my = Mlwin.mouse_screen () in
       let fx, fy, _, _ = Mlwin.frame () in
@@ -2046,7 +2061,7 @@ let win_mouse_down x y ~clicks ~button ~mods =
     (match button, !latest_model with
      | 1, _ -> strip_press x y
      | 2, Some m ->
-       let i = match pill_at x y with Some p -> p.index | None -> m.active in
+       let i = match pill_at (current_strip ()) x y with Some p -> p.index | None -> m.active in
        [menu_at (Tab_menu (List.nth m.tabs i).tab_id) x y]
      | _ -> [])
   else match surface_at x y with
@@ -2086,6 +2101,7 @@ let win_mouse_down x y ~clicks ~button ~mods =
         end else focus))
 
 let win_mouse_move x y ~mods =
+  let old_x, old_y = !mouse_xy in
   mouse_xy := x, y;
   match active_menu () with
   | Some menu ->
@@ -2095,8 +2111,10 @@ let win_mouse_move x y ~mods =
   | None when !win_drag = Wd_none && !sel_active_pane < 0 && find_hit x y <> None ->
     set_cursor (if Option.join (find_hit x y) = None then "ibeam" else "hand"); []
   | None ->
-  (* hover tracking drives the close-button visibility *)
-  let hv = match pill_at x y with Some p -> p.index | None -> -1 in
+  let strip_changed = (old_y < strip_h || y < strip_h) &&
+    (let strip = current_strip () in
+     strip_hover strip old_x old_y <> strip_hover strip x y) in
+  let capsule = match surface_at x y with Some {id;kind=Capsule;_} -> id | _ -> -1 in
   let pid, control = match pane_at x y with
     | Some pid -> (match header_at pid x y with Some i -> pid, i | None -> -1, -1)
     | None -> -1, -1 in
@@ -2105,11 +2123,12 @@ let win_mouse_move x y ~mods =
   let anim = Option.map (fun d -> d.div_anim) lane in
   let lane_changed = match anim, !hover_lane with
     | Some a, Some b -> a != b | None, None -> false | _ -> true in
-  let hover_dirty = hv <> !hover_tab || pid <> !hover_header || control <> !hover_control || lane_changed in
-  hover_tab := hv; hover_header := pid; hover_control := control; hover_lane := anim;
+  let hover_dirty = strip_changed || capsule <> !hover_capsule ||
+    pid <> !hover_header || control <> !hover_control || lane_changed in
+  hover_capsule := capsule; hover_header := pid; hover_control := control; hover_lane := anim;
   let shape = match lane with
     | Some d -> if d.div_horiz then "resize-x" else "resize-y"
-    | None when control >= 0 || Option.exists (fun s -> s.kind=Capsule) (surface_at x y) -> "hand"
+    | None when control >= 0 || capsule >= 0 -> "hand"
     | None when y < strip_h || pid >= 0 -> "arrow"
     | None ->
       (match pane_at x y with
@@ -2188,6 +2207,44 @@ let with_shadow value child = custom (fun ctx parent ->
   let node = mount ctx ?parent child in
   Lui_ui.string_property ctx node Shadow value; node)
 
+(* One-point keylines on small window silhouettes, independent of shell font
+   and symbol-font fallback. Keep the square highlight inside the input slot:
+   the air between adjacent buttons is not a dead zone for pointer input. *)
+let chrome_icon ?(width=13) ink =
+  (* In a narrow split the router compresses all slots equally. Scale the
+     silhouette, but never make a drawn line thinner than one point. *)
+  let scale n = (n * min width 13 + 6) / 13 in
+  let length n = max 1 (scale n) in
+  let rule w h = row ~width:(length w) ~height:(length h) ~background:ink [] in
+  let window ?(main=`center) w h children =
+    row ~width:(length w) ~height:(length h) ~main ~cross:`center ~border_width:1 ~border_color:ink
+      ~corner_radius:2 children in
+  let drawing w h layers =
+    let w = length w and h = length h in
+    overlay ~width:w ~height:h (row ~width:w ~height:h [] :: layers) in
+  let at x y = overlay_child ~x:(float (scale x)) ~y:(float (scale y)) in
+  function
+  | `Split_right -> window 13 11 [rule 1 9]
+  | `Split_down -> window 13 11 [rule 11 1]
+  | `Float ->
+    drawing 13 11 [at 0 3 (rule 1 8); at 0 10 (rule 10 1); at 3 0 (window 10 8 [])]
+  | `Dock -> window ~main:`end_ 13 11 [row ~width:(length 5) ~height:(length 5) ~margin_right:1
+      ~margin_top:(scale 2) ~corner_radius:1 ~background:ink []]
+  | `Zoom -> drawing 11 11 [
+      at 0 0 (rule 4 1); at 0 0 (rule 1 4); at 7 0 (rule 4 1); at 10 0 (rule 1 4);
+      at 0 7 (rule 1 4); at 0 10 (rule 4 1); at 7 10 (rule 4 1); at 10 7 (rule 1 4)]
+  | `Minimize -> rule 9 1
+  | `Close -> text ~value:"×" ~font_size:(string_of_int (length 17)) ~font_weight:300
+      ~text_alignment:`center ~white_space:`nowrap ~margin_bottom:3 ~foreground:ink []
+  | `Plus -> drawing 11 11 [at 0 5 (rule 11 1); at 5 0 (rule 1 11)]
+
+let chrome_control ~width ~hover icon =
+  let side = min width 19 in
+  row ~width ~height:19 ~main:`center ~cross:`center [
+    row ~width:side ~height:19 ~main:`center ~cross:`center ~corner_radius:5
+      ?background:(if hover then Some (control_hover_bg ()) else None)
+      [chrome_icon ~width (if hover then chrome_fg () else muted ()) icon]]
+
 let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
@@ -2231,10 +2288,8 @@ let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id
     let button_w = control_width w actions in
     let controls =
       if (not floating && !hover_header <> pane_id) || button_w = 0 then [] else
-      Array.to_list (Array.mapi (fun i (glyph, _) ->
-        text ~width:button_w ~height:header_height ~value:glyph ~text_alignment:`center
-          ~background:(if !hover_header=pane_id && i = !hover_control then accent_bg () else "#00000000")
-          ~foreground:(muted ()) ~font_size:"12" ~white_space:`nowrap []) actions)
+      Array.to_list (Array.mapi (fun i (icon, _) ->
+        chrome_control ~width:button_w ~hover:(!hover_header=pane_id && i = !hover_control) icon) actions)
     in
     let id part = Printf.sprintf "pane-%d-%s" pane_id part in
     let header = row ~accessibility_identifier:(id "header") ~height:header_height ~shrink:0. ~cross:`center
@@ -2284,6 +2339,10 @@ let rec node_view send ~font_size ~find ~landing ~w ~h focus_id = function
 (* Tab strip: a row of tab buttons. *)
 let strip_view m _send : t =
   let strip = tab_strip m in
+  (* Adding, closing or renaming a tab can move the plus and close slots
+     underneath a stationary pointer. Hit-test the layout being drawn. *)
+  let x, y = !mouse_xy in
+  let hovered, action = strip_hover strip x y in
   let tabs = List.map (fun p ->
     let cur = p.index = m.active in
     row ~accessibility_identifier:("tab-" ^ string_of_int (p.index + 1))
@@ -2297,9 +2356,9 @@ let strip_view m _send : t =
             ~font_size:"12" ~padding_horizontal:9 ~white_space:`nowrap
             ~text_alignment:`center
             ~truncate:true [];
-          text ~value:(if !hover_tab = p.index then "×" else "")
-            ~foreground:(if cur then muted () else subtle ())
-            ~font_size:"13" ~text_alignment:`center ~width:close_width [] ]) strip.pills
+          (if hovered = p.index then
+             chrome_control ~width:close_width ~hover:(action = `Close) `Close
+           else row ~width:close_width []) ]) strip.pills
   in
   let btn width value = text ~value ~width ~text_alignment:`center ~foreground:(muted ())
     ~font_size:"15" ~white_space:`nowrap [] in
@@ -2308,7 +2367,8 @@ let strip_view m _send : t =
   let badge = if (active_tab m).zoomed_pane <> 0 && used + 50 < fst !window_px then
     [row ~grow:1. []; text ~value:"ZOOM" ~foreground:"#7f8cff" ~font_size:"10" ~width:45 []] else [] in
   row ~height:strip_height ~cross:`center ~shrink:0. ~padding_horizontal:4
-    (row ~width:(pill_start - 4) [] :: tabs @ paging @ [btn plus_width "+"] @ badge)
+    (row ~width:(pill_start - 4) [] :: tabs @ paging @
+      [chrome_control ~width:plus_width ~hover:(action = `Plus) `Plus] @ badge)
 
 let palette_view m send : t list =
   if not m.palette_open then []
@@ -2384,10 +2444,14 @@ let surface_view m send s =
   let child = match s.kind with
     | Capsule ->
       let title = Option.fold ~none:"shell" ~some:pane_title (Hashtbl.find_opt registry s.id) in
+      let hover = !hover_capsule = s.id in
+      let ink = if hover then chrome_fg () else muted () in
       column ~key:name ~accessibility_identifier:name ~width:w ~height:h ~main:`center
-        ~background:(panel ()) ~border_width:1 ~border_color:(focus_border ()) ~corner_radius:13
-        [text ~value:title ~foreground:(chrome_fg ()) ~font_size:"12" ~text_alignment:`center
-           ~white_space:`nowrap ~truncate:true []]
+        ~background:(if hover then accent_bg () else panel ()) ~border_width:1
+        ~border_color:(card_border ()) ~corner_radius:13
+        [row ~cross:`center ~gap:7 ~padding_horizontal:9
+           ((if w >= 55 then [chrome_icon ink `Float] else []) @
+            [text ~value:title ~foreground:ink ~font_size:"12" ~truncate:true ~white_space:`nowrap []])]
     | Free | Landing ->
       column ~key:name ~accessibility_identifier:name ~width:w ~height:h
         [pane_view send ~font_size:m.font_size ~find:m.find ~floating:(s.kind=Free)

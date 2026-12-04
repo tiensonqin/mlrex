@@ -1,5 +1,13 @@
 # Terminal and pane input changes
 
+## Pane and tab controls
+
+Pane headers and tab controls now use compact icons with a rounded hover
+highlight. A minimized pane shows a window icon beside its title. Only the
+artwork changed: click regions, action order, reveal rules and accessibility
+identifiers are unchanged. For example, scripts that click the trailing close
+slot of a tab or restore a `floating-ID` capsule need no changes.
+
 ## Native session output wakes the window loop
 
 No configuration, daemon restart or session migration is required for the
