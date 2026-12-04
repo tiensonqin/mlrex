@@ -172,6 +172,24 @@ of being compressed, scrollable as a vertical strip of panes.
   (spring snap only), multiple simultaneous column-scroll columns in
   one tab.
 
+Implementation clarifications:
+
+- The tiled tree has no column objects. A column is the maximal subtree
+  of purely up/down splits containing the focused leaf (a single leaf also
+  qualifies). A left/right fork interrupts a stack; independently aligned
+  tiles in different subtrees are not merged. This keeps surrounding tiles
+  and saved divider ratios unchanged. In a nested stack the viewport fits
+  its subtree; the auto **row** height is still the full content height.
+- V1 always acts on tiled focus, not a right-edge hit test. Toggling another
+  column transfers scrolling to it. Floats and zoom do not expose a column
+  viewport; switching to the horizontal strip suspends the tiled presentation.
+- The horizontal strip separates wheel ownership by axis. Both operations
+  here use Y, so a settled, fully presented grid with history gets ordinary
+  terminal wheel routing; its header still pans the strip. Shift-wheel on
+  a grid always takes the terminal path. Vertical session offsets preserve
+  settled nearest-edge positions rather than rounding those positions away
+  (only an unfinished wheel gesture is rounded to its snap destination).
+
 ## Alternatives considered
 
 - **Accordion (aerospace-style)**: unfocused columns collapse to thin

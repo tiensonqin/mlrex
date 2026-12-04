@@ -11,6 +11,7 @@ file. All keys are optional; without a file, mlrex uses the defaults below.
   "scrollback_lines": 10000,
   "default_layout": "scrolling",
   "scroll_column_width": 0,
+  "scroll_row_height": 0,
   "theme": "light"
 }
 ```
@@ -22,6 +23,7 @@ file. All keys are optional; without a file, mlrex uses the defaults below.
 | `scrollback_lines` | Unset (Ghostty's native budget) | Nonnegative integer target for **physical rows per pane**, including wrapped rows. Ghostty prunes complete pages, not individual rows: more history than the target, even at zero, can remain. Ghostty's byte budget also applies. |
 | `default_layout` | `"tiled"` | `"tiled"` or `"scrolling"` for new tabs, including a new window's first tab. Restored tabs use their saved mode; a legacy session without a mode is tiled. |
 | `scroll_column_width` | `0` | Uniform strip column width in logical pixels. `0` (auto) uses the greater of 80 text cells plus pane insets and one third of the current window width. A positive integer selects a fixed width (up to 16384, the session geometry limit). Invalid or negative values use auto. |
+| `scroll_row_height` | `0` | Height in logical pixels of each pane in a **scrolling tiled column**, including its header and insets. Auto (`0`, missing, negative, or invalid) is the full window content height below the tab strip. Positive integers select a fixed height, capped at 16384. Does not affect normal tiles or the horizontal strip. |
 | `theme` | `"dark"` | `"light"` or `"dark"` for window chrome and default terminal foreground/background. Explicit terminal palette/RGB colors are not inverted. |
 | `resume_policy` | `"off"` | `"verify-mac-only"` opts in to executing [authenticated OSC 7577 program reports](osc7577.md) without confirmation on **cold** pane restoration. Unrecognized values disable it. Read at **session server startup**, not on GUI reattachment. |
 
@@ -36,6 +38,15 @@ to change just the current tab. For example, with a 720-point window and
 points; focusing it pans the viewport 180 points, not a whole column.
 See [Scrolling pane layout](api-migrations.md#scrolling-pane-layout) for shortcuts
 and session compatibility.
+
+For a sidebar, stay in **Tiled**, split right, then split the right-hand pane
+down as many times as needed. With focus in the sidebar, press **Ctrl-Shift-S**
+(**Toggle Column Scroll**). Each pane now has the configured row height;
+the main pane stays put. Wheel over the sidebar or use **Ctrl-Cmd-Up/Down**
+to visit its panes. **Shift-wheel** scrolls terminal history; a fully visible,
+settled terminal with history also accepts a plain wheel over its grid.
+Wheel over the pane header to pan past it. Toggle again to restore the split
+ratios. Only one column per tab can scroll at a time.
 
 ## Session and file locations
 

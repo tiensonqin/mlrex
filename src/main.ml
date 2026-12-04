@@ -1148,6 +1148,11 @@ let script_input (s : surf) action =
       (Terminal_app.column_width m)
       (Terminal_app.columns_of t.root |> List.map (fun s -> String.concat ":" (List.map string_of_int s))
        |> String.concat ",");
+    Option.iter (fun (col:Terminal_app.tiled_column) ->
+      let axis = Terminal_app.vertical_axis m col in
+      log "column_scroll rows=%s offset=%.2f target=%.2f row_height=%d viewport_height=%d"
+        (String.concat ":" (List.map string_of_int col.rows))
+        col.vertical.offset.cur col.vertical.offset.target axis.item axis.view) t.column_scroll;
     log "cursor=%s" !(Terminal_app.cursor_shape);
     List.iter (fun (p : Terminal_app.floating) ->
       log "float pane=%d x=%d y=%d width=%d height=%d layer=%d minimized=%b"
@@ -1190,6 +1195,8 @@ let script_input (s : surf) action =
   | ["left"] -> input (Input.Key_down (Arrow_left, mods, false))
   | ["ctrl-shift-l"] -> input (Input.Key_down (Input.key_of_sdl_scancode 15,
       {mods with ctrl=true; shift=true}, false))
+  | ["ctrl-shift-s"] -> input (Input.Key_down (Input.key_of_sdl_scancode 22,
+      {mods with ctrl=true; shift=true}, false))
   | [(("peek" | "focus" | "move-pane") as command); direction] ->
     let key = match direction with "left" -> Input.Arrow_left | "right" -> Arrow_right
       | "up" -> Arrow_up | _ -> Arrow_down in
@@ -1203,6 +1210,7 @@ let script_input (s : surf) action =
   | "editing" :: text -> text_event (Text_editing (String.concat ":" text, 0, 0))
   | "type" :: text -> text_event (Text_input (String.concat ":" text))
   | ["wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, mods))
+  | ["shift-wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, {mods with shift=true}))
   | ["wheel"; dx; dy] -> input (Input.Wheel_mods (float_of_string dx, float_of_string dy, mods))
   | [kind; xs; ys] ->
     (match float_of_string_opt xs, float_of_string_opt ys with

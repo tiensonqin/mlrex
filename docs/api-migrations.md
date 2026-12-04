@@ -1,5 +1,47 @@
 # Terminal and pane input changes
 
+## Vertical scrolling in a tiled column
+
+In a tiled tab, **Toggle Column Scroll** (⌃⇧S) changes only the focused
+column. A column is the largest rectangular subtree containing that pane
+and **only** up/down splits, or the pane by itself. For a sidebar, split
+right first, then split down within the sidebar. No shells or divider
+ratios change. Invoke it again in that column to go back to normal tiles;
+invoke it in a different column to transfer scrolling there. A zoomed
+pane or floating focus is not a column toggle target. Switching to the
+horizontal layout suspends this presentation without discarding it.
+
+* `scroll_row_height` is optional; `0` means the full content height,
+  even in a stack below another tile. For example, `"scroll_row_height": 220`
+  puts two and a bit rows in a 500-point content area. See [config.md](config.md).
+* ⌃⌘↑/↓ focuses adjacent rows. Only the hidden edge of the new row is
+  scrolled into view. Leaving the column does not pick a new scroll target.
+  Wheel-down over the column pans toward later rows (48 points per SDL
+  notch); after 120 ms without input it springs to a row boundary, clamped
+  at the ends. Neither wheel panning nor snapping moves keyboard focus.
+* Shift-wheel over a text grid always uses terminal scrollback. Plain wheel
+  over a row's grid uses the usual terminal scrollback/mouse-report routing
+  if the viewport is at rest, the pane has history, and the whole row is
+  visible (or an oversized row fills the viewport). Use the header to pan
+  instead. A floating pane over the column keeps its own wheel events.
+  Zoomed tiles, other columns and horizontal-strip gestures are unchanged.
+
+**Session compatibility:** A tab can now include
+`"column_scroll": {"pane": 2, "offset": 220}`. `pane` references a tiled
+leaf in the existing `tree`, not a floating pane or a column number.
+`offset` is a nonnegative Y offset in logical pixels. A settled nearest-edge
+offset is preserved exactly, including one between row boundaries; an
+in-progress wheel gesture records its snap destination. Restore remaps the
+leaf ID to the reattached pane and clamps the offset to the current extent.
+If the representative leaves the tree, the first remaining row represents
+the column. A missing field means regular tiled division. No session version
+bump or server change: older clients ignore the field and drop it when saving.
+
+**Automation:** `ctrl-shift-s` and `shift-wheel:DY` exercise the key and
+wheel routers. For example, `MLREX_SCRIPT=split,splitdown,ctrl-shift-s,inspect`
+shows the sidebar row IDs, current and target offsets, row and viewport
+height; offscreen rows have no mounted grid rectangles.
+
 ## Scrolling pane layout
 
 **Toggle Layout** (⌃⇧L, palette, or the **Tiled / Strip** button after **+**)
