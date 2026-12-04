@@ -355,7 +355,33 @@ let fuzzy_match query name =
 
 let pane_rects : (int, int * int * int * int) Hashtbl.t = Hashtbl.create 8  (* id -> x,y,w,h *)
 let mouse_xy = ref (0.0, 0.0)
+
+let sel_text rt =
+  match rt.sel with
+  | None -> ""
+  | Some (sx, sy, ex, ey) ->
+    let cols, _rows = Mlterm.size rt.term in
+    let buf = Buffer.create 256 in
+    for y = sy to ey do
+      let cells = Mlterm.row rt.term y in
+      let s0 = if y = sy then sx else 0 in
+      let e0 = if y = ey then ex + 1 else cols in
+      let line = Buffer.create 80 in
+      for x = s0 to min (e0 - 1) (Array.length cells - 1) do
+        Buffer.add_string line cells.(x).Mlterm.text
+      done;
+      (* trim trailing whitespace per line, like other terminals *)
+      let str = Buffer.contents line in
+      let len = ref (String.length str) in
+      while !len > 0 && str.[!len - 1] = ' ' do decr len done;
+      Buffer.add_string buf (String.sub str 0 !len);
+      if y < ey then Buffer.add_char buf '\n'
+    done;
+    Buffer.contents buf
+
+
 let sel_active_pane = ref (-1)
+let sel_anchor = ref (0, 0)
 
 let pane_at x y =
   let xi, yi = int_of_float x, int_of_float y in
@@ -393,9 +419,10 @@ let rec update_inner model action =
         (* copy the focused pane's selection, if any *)
         (match active_pane_rt model with
          | Some rt when rt.sel <> None ->
-           let txt = Mlterm.format_selection rt.term in
+           let txt = sel_text rt in
            if txt <> "" then ignore (Lui_shell.clipboard_write txt);
-           model
+           rt.sel <- None;
+           { model with version = model.version + 1 }
          | _ -> model)
       | "p" -> if mods.shift then { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 } else model
       | "t" -> if mods.shift then update_inner model Undo_close else new_tab model
@@ -801,7 +828,9 @@ let strip_bg = "#12131f"
 
 let blink_on = ref true
 
-let runs_of_row ?(cursor_x = -1) cells =
+let sel_bg = "#3d5288"  (* muted blue, close to macOS selection tone *)
+
+let runs_of_row ?(cursor_x = -1) ?(sel = None) cells =
   let runs = ref [] in
   let cur_text = Buffer.create 64 in
   let cur_key = ref "" in
@@ -814,8 +843,12 @@ let runs_of_row ?(cursor_x = -1) cells =
   Array.iteri (fun x (c : Mlterm.cell) ->
     let fg = color_of c.fg_tag c.fg default_fg in
     let bg = color_of c.bg_tag c.bg default_bg in
+    let in_sel = match sel with
+      | Some (s0, e0) -> x >= s0 && x < e0
+      | None -> false in
+    let bg = if in_sel then sel_bg else bg in
     let fg, bg, inv =
-      if x = cursor_x && !blink_on then bg, fg, true else fg, bg, false in
+      if x = cursor_x && !blink_on && not in_sel then bg, fg, true else fg, bg, false in
     let key = Printf.sprintf "%s|%s|%d|%b" fg bg c.attrs inv in
     if key <> !cur_key then begin flush (); cur_key := key end;
     Buffer.add_string cur_text c.text
@@ -823,8 +856,8 @@ let runs_of_row ?(cursor_x = -1) cells =
   flush ();
   List.rev !runs
 
-let row_view cells cell_h cursor_x =
-  let runs = runs_of_row ~cursor_x cells in
+let row_view ?(sel = None) cells cell_h cursor_x =
+  let runs = runs_of_row ~cursor_x ~sel cells in
   row ~height:cell_h
     (List.map (fun (key, txt) ->
        let fg, bg = match String.split_on_char '|' key with
@@ -879,18 +912,34 @@ let sel_drag_window x y =
   let pid = !sel_active_pane in
   if pid >= 0 then
     match Hashtbl.find_opt registry pid with
-    | Some rt when rt.gesture <> 0n ->
+    | Some rt ->
       (match cell_at_pixel pid x y with
        | Some (col, row) ->
-         let refb = Mlterm.grid_ref_raw rt.term ~x:col ~y:row in
-         if Bytes.length refb = 24 then begin
-           let cols, rows = Mlterm.size rt.term in
-           apply_sel rt (Mlterm.drag_raw rt.gesture rt.term refb x y cols 8 0 (rows * cell_h_px));
-           true
-         end else false
+         let ax, ay = !sel_anchor in
+         rt.sel <- Some (norm_sel (ax, ay, col, row));
+         Printf.eprintf "SELD sel=%s\n%!" (match rt.sel with Some (a,b,c,e) -> Printf.sprintf "%d,%d-%d,%d" a b c e | None -> "none");
+         true
        | None -> false)
     | _ -> false
   else false
+
+(* selection is tracked purely in OCaml: press remembers the anchor cell,
+   drag extends the focus cell. (the ghostty selection-gesture FFI proved
+   unstable — double/triple-click semantics can revisit it later) *)
+let sel_press_window x y =
+  match pane_at x y with
+  | None -> false
+  | Some pid ->
+    (match Hashtbl.find_opt registry pid with
+     | Some rt ->
+       (match cell_at_pixel pid x y with
+        | Some (col, row) ->
+          sel_active_pane := pid;
+          sel_anchor := (col, row);
+          rt.sel <- None;
+          true
+        | None -> false)
+     | None -> false)
 
 let sel_release_window () =
   let pid = !sel_active_pane in
@@ -903,9 +952,17 @@ let pane_view send pane_id focused =
   | Some rt ->
     let cx, cy = Mlterm.cursor rt.term in
     let _cols, nrows = Mlterm.size rt.term in
+    let cols_n, _ = Mlterm.size rt.term in
     let rows = List.init nrows (fun y ->
       let cells = Mlterm.row rt.term y in
-      row_view cells cell_h_px (if y = cy && focused then cx else -1))
+      let row_sel = match rt.sel with
+        | Some (sx, sy, ex, ey) when y >= sy && y <= ey ->
+          let s0 = if y = sy then sx else 0 in
+          let e0 = if y = ey then ex + 1 else cols_n in
+          if e0 > s0 then Some (s0, e0) else None
+        | _ -> None
+      in
+      row_view ~sel:row_sel cells cell_h_px (if y = cy && focused then cx else -1))
     in
     column ~grow:1. ~margin:6
       ~background:(if focused then default_bg else "#14151f")
@@ -915,6 +972,7 @@ let pane_view send pane_id focused =
       ~border_width:1
       ~padding:9
       ~on_pointer_down:(fun d ->
+        Printf.eprintf "PANE down id=%d x=%.0f y=%.0f\n%!" pane_id d.x d.y;
         ignore (send (Focus_pane pane_id));
         if rt.gesture = 0n then rt.gesture <- Mlterm.gesture_create ();
         (match cell_at_pixel pane_id d.x d.y with
@@ -924,9 +982,10 @@ let pane_view send pane_id focused =
              sel_active_pane := pane_id;
              let ns = Int64.of_float (Unix.gettimeofday () *. 1e9) in
              apply_sel rt (Mlterm.press_raw rt.gesture rt.term refb d.x d.y ns);
+             Printf.eprintf "SEL press col=%d row=%d sel=%s\n%!" col row (match rt.sel with Some (a,b,c,e) -> Printf.sprintf "%d,%d-%d,%d" a b c e | None -> "none");
              ignore (send (Pumped 1))
-           end
-         | None -> ()))
+           end else Printf.eprintf "SEL press empty-ref col=%d row=%d\n%!" col row
+         | None -> Printf.eprintf "SEL press: outside grid x=%.0f y=%.0f\n%!" d.x d.y))
       rows
 
 (* The split tree lays out recursively: each split is a row or column

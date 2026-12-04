@@ -25,6 +25,13 @@ static void unify_one(id win) {
 
 CAMLprim value mlwin_unify(value unit) {
   id app = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSApplication"), sel_registerName("sharedApplication"));
+  /* a bare executable defaults to the prohibited activation policy: no
+     key window, no mouse-moved events, clicks swallowed by activation.
+     become a regular app and take focus so input actually arrives. */
+  typedef long (*msg_l)(id, SEL, long);
+  ((msg_l)objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
+  typedef void (*msg_b)(id, SEL, int);
+  ((msg_b)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), 1);
   id wins = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
   long n = ((long (*)(id, SEL))objc_msgSend)(wins, sel_registerName("count"));
   for (long i = 0; i < n; i++) {

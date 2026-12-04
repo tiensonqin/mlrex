@@ -117,6 +117,11 @@ static struct custom_operations mlterm_ops = {
    reports etc.) are simply not delivered — acceptable for v0 bring-up,
    noted in the OCaml interface. */
 
+/* selection bindings need the raw ghostty handle behind the custom block */
+void *mlterm_ghostty_handle(value vt) {
+  return (void *)(uintptr_t)Mlterm_val(vt)->h;
+}
+
 CAMLprim value mlterm_create(value cols, value rows) {
   CAMLparam2(cols, rows);
   CAMLlocal1(v);

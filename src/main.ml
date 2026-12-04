@@ -59,6 +59,8 @@ let mods_of_keymod km =
    display events are handled (and routed) in [handle_window_event] /
    [drain_events] before this is called, so the Window_event arm here
    only sees events that survived routing. *)
+let raw_log = ref (try Sys.getenv "MLREX_RAWLOG" = "1" with Not_found -> false)
+
 let input_of_event e =
   let open Input in
   match (Sdl.Event.value e).kind with
@@ -71,8 +73,12 @@ let input_of_event e =
                                    mods_of_keymod key.keymod, key.repeat))
   | Text_input text -> Some (Text_input text)
   | Text_editing (text, start, length) -> Some (Text_editing (text, start, length))
-  | Mouse_motion motion -> Some (Move (motion.x, motion.y))
+  | Mouse_motion motion ->
+    (if !raw_log then Printf.eprintf "RAW motion %.0f %.0f\n%!" motion.x motion.y);
+    Some (Move (motion.x, motion.y))
   | Mouse_button_down button ->
+    Printf.eprintf "RAW btn-down %.0f %.0f\n%!" button.x button.y;
+    
     Some (Button_down (button.x, button.y, Input.button_of_sdl button.button,
                        button.clicks, mods_of_keymod (Sdl.get_mod_state ())))
   | Mouse_button_up button ->
@@ -875,6 +881,9 @@ let handle_sdl_event e =
         | Input.Button_up (_, _, _, _) ->
           if Terminal_app.sel_release_window () then
             ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
+        | Input.Button_down (bx, by, _, _, _) ->
+          if Terminal_app.sel_press_window bx by then
+            ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
         | Input.Move (mx, my) ->
           Terminal_app.mouse_xy := (mx, my);
           if Terminal_app.sel_drag_window mx my then
@@ -900,7 +909,10 @@ let handle_sdl_event e =
             | Input.End -> "end"
             | Input.Page_up -> "pageup"
             | Input.Page_down -> "pagedown"
-            | Input.Other _ -> ""
+            | Input.Other n ->
+              (match Input.char_of_scancode n with
+               | Some c -> String.make 1 c
+               | None -> "")
           in
           if name <> "" then
             ignore (Lui_app.send s.driver.app
