@@ -560,10 +560,10 @@ let rec path_of target = function
 let rec insert_at path horizontal new_leaf node =
   match path, node with
   | _, Empty -> new_leaf
-  | [], leaf -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, leaf, new_leaf)
+  | [], leaf -> Split (horizontal, { cur = 1.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, leaf, new_leaf)
   | true :: rest, Split (h, anim, a, b) -> Split (h, anim, insert_at rest horizontal new_leaf a, b)
   | false :: rest, Split (h, anim, a, b) -> Split (h, anim, a, insert_at rest horizontal new_leaf b)
-  | _, Leaf _ -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, node, new_leaf)
+  | _, Leaf _ -> Split (horizontal, { cur = 1.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, node, new_leaf)
 
 (* Find the parent split of a leaf: its anim and whether the leaf is
    the first child. *)
@@ -654,7 +654,8 @@ let split_at_focus ?(before = false) horizontal m =
   let t = active_tab m in
   let id = fresh_id () in
   ignore (spawn_pane ~font_size:m.font_size id 80 24);
-  let anim = { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
+  let cur = if before then 0.0 else 1.0 in
+  let anim = { cur; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
   let tiled = if find_float t t.focus <> None then first_pane t.root else t.focus in
   let root = if tiled=0 then Leaf id else map_leaf tiled (fun () ->
     if before then Split (horizontal, anim, Leaf id, Leaf tiled)
@@ -772,6 +773,7 @@ let fuzzy_match query name =
 
 
 let pane_rects : (int, int * int * int * int) Hashtbl.t = Hashtbl.create 8  (* id -> x,y,w,h *)
+let pane_sizes : (int, int * int) Hashtbl.t = Hashtbl.create 8
 let mouse_xy = ref (0.0, 0.0)
 
 let strip_height = 34
@@ -1391,34 +1393,42 @@ let divider_lanes : div_lane list ref = ref []
 let compute_rects ?(zoomed_pane = 0) node =
   let wx, wy = !window_px in
   let total_w = max 0 wx and total_h = max 0 (wy - strip_height) in
-  Hashtbl.reset pane_rects;
+  Hashtbl.clear pane_rects;
+  Hashtbl.clear pane_sizes;
   divider_lanes := [];
-  let rec go x y w h = function
+  (* Hit testing follows the painted spring. Terminals use the destination
+     size so one split does not reflow history and signal the PTY each frame. *)
+  let rec go x y w h target_w target_h = function
     | Empty -> ()
-    | Leaf id -> Hashtbl.replace pane_rects id (x, y, w, h)
+    | Leaf id ->
+      Hashtbl.replace pane_rects id (x, y, w, h);
+      Hashtbl.replace pane_sizes id (target_w, target_h)
     | Split (horizontal, anim, a, b) ->
       let ratio = anim.cur in
       anim.px_extent <- (if horizontal then w else h);
-      if horizontal then begin
+      (if horizontal then begin
         let w1, w2 = split_sizes w ratio in
+        let target1, target2 = split_sizes target_w anim.target in
         divider_lanes := { div_anim = anim; div_horiz = true;
                            div_x = x + w1 - 5; div_y = y; div_w = 11; div_h = h;
                            div_origin = x; div_extent = w } :: !divider_lanes;
-        go x y w1 h a;
-        go (x + w1 + divider_width) y w2 h b
+        go x y w1 h target1 target_h a;
+        go (x + w1 + divider_width) y w2 h target2 target_h b
       end else begin
         let h1, h2 = split_sizes h ratio in
+        let target1, target2 = split_sizes target_h anim.target in
         divider_lanes := { div_anim = anim; div_horiz = false;
                            div_x = x; div_y = y + h1 - 5; div_w = w; div_h = 11;
                            div_origin = y; div_extent = h } :: !divider_lanes;
-        go x y w h1 a;
-        go x (y + h1 + divider_width) w h2 b
-      end
+        go x y w h1 target_w target1 a;
+        go x (y + h1 + divider_width) w h2 target_w target2 b
+      end);
+      if anim.closing_pane <> 0 then Hashtbl.remove pane_sizes anim.closing_pane
   in
   if zoomed_pane <> 0 then
-    Hashtbl.replace pane_rects zoomed_pane (0, strip_height, total_w, total_h)
+    go 0 strip_height total_w total_h total_w total_h (Leaf zoomed_pane)
   else
-    go 0 strip_height total_w total_h node
+    go 0 strip_height total_w total_h total_w total_h node
 
 let activate m =
   window_px := !(m.dimensions);
@@ -1441,6 +1451,7 @@ let activate m =
       let x,y,w,h = panel_frame !window_px p in
       let frame = x,y+strip_height,w,h in
       Hashtbl.replace pane_rects p.pane frame;
+      Hashtbl.replace pane_sizes p.pane (w,h);
       {id=p.pane; kind=Free; z=p.layer; frame}
     end) t.floating in
   panel_surfaces := Option.fold ~none:panels ~some:(fun id ->
@@ -1467,7 +1478,7 @@ let divider_at x y =
     xi >= d.div_x && xi < d.div_x + d.div_w && yi >= d.div_y && yi < d.div_y + d.div_h) !divider_lanes
 
 let sync_sizes () =
-  Hashtbl.iter (fun id (_,_,w,h) ->
+  Hashtbl.iter (fun id (w,h) ->
     match Hashtbl.find_opt registry id with
     | Some rt when w > 0 && h > 0 ->
       let cell_w, cell_h_px, cell_w_px = metrics_for_font rt.pane_font_size in
@@ -1487,7 +1498,7 @@ let sync_sizes () =
         if want_cols <> cols || want_rows <> rows then
           Session_client.resize rt.session ~cols:want_cols ~rows:want_rows
       end
-    | _ -> ()) pane_rects
+    | _ -> ()) pane_sizes
 
 (* ---------- per-frame pump ---------- *)
 
@@ -2350,7 +2361,10 @@ let pane_view _send ~font_size ~find ~marked ?(zoomed = false) ?(floating=false)
         text ~value:(pane_title rt) ~width:(max 0 (inner - 12 - List.length controls * button_w))
           ~font_size:"11" ~foreground:(muted ()) ~truncate:true ~white_space:`nowrap []] @ controls)
     in
-    let body = column ~accessibility_identifier:(id "grid") ~grow:1. rows in
+    let body = custom (fun ctx parent ->
+      let node = mount ctx ?parent (column ~accessibility_identifier:(id "grid") ~grow:1. rows) in
+      Lui_ui.string_property ctx node Overflow "hidden";
+      node) in
     let body = if marked = "" || not focused || not rt.alive ||
                   cursor_row < 0 || cursor_row >= nrows then body else
       let x = cell_boundary cell_w cx in

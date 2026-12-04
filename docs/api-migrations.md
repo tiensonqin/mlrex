@@ -1,5 +1,14 @@
 # Terminal and pane input changes
 
+## Split animation and idle windows
+
+New splits grow in from the requested edge. The pane viewport follows the
+divider, while the terminal gets the destination rows and columns once per
+layout change. Direct mouse drags continue to resize the PTY as they move.
+After eight idle seconds the cursor stays visible and Metal releases spare
+drawables. Input and shell output resume blinking. Hidden and minimized
+windows release spare drawables and paint again when restored.
+
 ## Refresh-paced drawing and Metal statistics
 
 No config, session or daemon protocol change. Visible windows now sample
@@ -18,8 +27,8 @@ tests only (integers 1–120; default 60). It does not select a monitor mode.
   previously received feedback but did not advance in the sample.
 * `frame_clock:` logs the target rate, **not** a measured rate.
   In `LUI_FRAME_STATS=1`, `frame_stats.time_s` is now taken after asynchronous
-  Metal submission; `present_ms` times enqueue, not GPU completion or
-  scanout. Scripts timing visible changes should use the
+  Metal submission. `encode_ms` includes the combined render and presentation
+  enqueue, and `present_ms` is zero. Scripts timing visible changes should use the
   [compositor probe](frame-pacing.md). `pump_stats` no longer emits fake
   terminal activity for spring motion; for example `activity=1` in an
   echo-only fixture is one received byte, not one animation step.

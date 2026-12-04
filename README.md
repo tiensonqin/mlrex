@@ -16,9 +16,12 @@ For fonts, scrollback, appearance and session restore, see
 
 ## Build
 
-Requires opam with `lui` pinned to a checkout of github.com/logseq/lui:
+Requires opam with `lui` pinned to a checkout containing the
+[Metal window rendering update](https://github.com/logseq/lui/commit/9481a71ed9e20bd3d61ca4b139237606260280bd).
+To build against that revision, run:
 
 ```sh
+git -C /path/to/lui switch --detach 9481a71ed9e20bd3d61ca4b139237606260280bd
 opam pin add lui /path/to/lui --kind path
 opam reinstall lui
 dune build src/main.exe

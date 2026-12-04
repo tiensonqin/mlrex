@@ -34,7 +34,6 @@ let perf_s () =
 
 let profile_layout_ms = ref 0.
 let profile_encode_ms = ref 0.
-let profile_present_ms = ref 0.
 
 module Profiled_layout = struct
   include Lui_layout
@@ -179,6 +178,8 @@ let frames_target : int option ref = ref None
 let iter_no = ref 0
 let headless_elapsed = ref 0.
 let blink_phase = ref 0
+let last_activity_s = ref neg_infinity
+let cursor_idle_s = 8.
 let last_drag_tick = ref 0.
 let boot_t0 = ref (Unix.gettimeofday())
 let inject_fired = ref false
@@ -493,6 +494,12 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
   let swap_paced = d.vsync && not d.rate_limited in
   let decision =
     if !headless then Frame.Present
+    else if not shown && not live_resize then begin
+      (* A cursor blink or shell output must not recreate drawables for
+         a hidden window. Its next visible frame uses the latest state. *)
+      Option.iter Lui_metal.trim d.metal;
+      Frame.Idle
+    end
     else match d.metal with
       | _ when live_resize -> Frame.Present
       | Some metal when d.display_link && shown ->
@@ -515,7 +522,6 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      let frame_s = surface_time_s s in
      profile_layout_ms := 0.;
      profile_encode_ms := 0.;
-     profile_present_ms := 0.;
      let allocation_before = if frame_stats then
        Some (Gc.allocated_bytes (), (Gc.quick_stat ()).minor_collections) else None in
      Lui_host.tick s.host ~now:frame_s;
@@ -579,7 +585,7 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
           (Gc.allocated_bytes () -. before)
           (after.minor_collections - collections)
           (List.length (Lui_host.scene s.host).Lui_scene.ops)
-          !profile_layout_ms !profile_encode_ms !profile_present_ms);
+          !profile_layout_ms !profile_encode_ms 0.);
      (* For timer-paced backends use frame START slots, not paint completion
         plus a whole new period. Preserve phase across rounded SDL waits. *)
      let slot = match d.fallback_slot_ms with
@@ -595,6 +601,8 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      if d.frame mod 60 = 0 then begin
        stats_report d.stats (!(d.renderer_cell)).Lui_host.name
      end
+   | Frame.Idle when shown && now_s -. !last_activity_s >= cursor_idle_s ->
+     Option.iter Lui_metal.trim d.metal
    | Frame.Wait_ms _ | Frame.Idle -> ());
   decision
 
@@ -733,7 +741,7 @@ let open_window ~title ~idx (model : Terminal_app.model) =
     match !prefer_metal with
     | false -> None
     | true -> (
-      match Lui_metal.init_window (Sdl.unsafe_ptr_of_window !win) with
+      match Lui_metal.init_window ~readback:false (Sdl.unsafe_ptr_of_window !win) with
       | Ok m -> Some m
       | Error e ->
         warn "lui_metal.init_window failed (%s); falling back to GL" e;
@@ -784,15 +792,11 @@ let open_window ~title ~idx (model : Terminal_app.model) =
           render =
             (fun s ->
                if not frame_stats then begin
-                 Lui_metal.render m s;
-                 Lui_metal.present_async m
+                 Lui_metal.render_and_present m s
                end else begin
                  let start = perf_s () in
-                 Lui_metal.render m s;
-                 let present_start = perf_s () in
-                 Lui_metal.present_async m;
-                 profile_encode_ms := !profile_encode_ms +. (present_start -. start) *. 1000.;
-                 profile_present_ms := !profile_present_ms +. (perf_s () -. present_start) *. 1000.
+                 Lui_metal.render_and_present m s;
+                 profile_encode_ms := !profile_encode_ms +. (perf_s () -. start) *. 1000.
                end;
                Bytes.empty) },
         false, None )
@@ -1008,6 +1012,7 @@ let handle_window_event e =
      | Shown | Restored -> Frame.set_visibility s.driver.sched Frame.Shown
      | Exposed -> Frame.request_frame s.driver.sched
      | Focus_gained ->
+       last_activity_s := perf_s ();
        Multi.set_focused windows id; Terminal_app.layout_dirty := true;
        update_ime_area ~force:true s
      | Focus_lost ->
@@ -1032,6 +1037,12 @@ let key_name : Input.key -> string = function
        | _ -> "")
 
 let handle_input ?(timestamp_ns=Int64.max_int) (s : surf) input =
+  if not !headless then begin
+    match input with
+    | Input.Key_down _ | Text_input _ | Text_editing _ | Button_down _ | Wheel_mods _ ->
+      last_activity_s := perf_s ()
+    | _ -> ()
+  end;
   check_preedit_owner s;
   Ui.tick_scrollbars s.ui ~now_ms:(surface_time_s s *. 1000.);
   let send a = ignore (Lui_app.send s.driver.app a) in
@@ -1313,6 +1324,7 @@ let () =
   prefer_metal :=
     not !headless && not !use_cpu && env <> "gl" && env <> "opengl";
   sdl_ok (Sdl.init Sdl.Init.(video + events));
+  last_activity_s := perf_s ();
   Lui_resource.set_completion_wake (fun () ->
     try Sdl.run_on_main_thread ignore with _ -> ());
   (* GL context requirements from lui_gl.mli: OpenGL 3.3 core,
@@ -1375,6 +1387,7 @@ let () =
       let activity = Terminal_app.pump_window ~now
         ~focused:(Option.exists (fun f -> f == s) focused) (Lui_app.model s.driver.app) in
       if activity > 0 then begin
+        if not !headless then last_activity_s := now;
         s.driver.content_dirty <- true;
         if frame_stats then log "pump_stats: time_s=%.6f activity=%d" (perf_s ()) activity
       end);
@@ -1416,6 +1429,7 @@ let () =
          in
          match act with
          | Some a ->
+           if not !headless then last_activity_s := now;
            (match Multi.first windows with
             | Some st -> ignore (Lui_app.send st.driver.app a)
             | None -> ())
@@ -1433,10 +1447,13 @@ let () =
                (Input.Key_down (Input.Tab, Input.mods_none, false)))
         | None -> ()
     end;
-    (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
+    (let idle_s = Float.max 0. (now -. !last_activity_s) in
+     let phase = if !headless then int_of_float (Unix.gettimeofday () *. 2.)
+       else if idle_s >= cursor_idle_s then -1
+       else int_of_float (idle_s *. 2.) in
      if phase <> !blink_phase then begin
        blink_phase := phase;
-       Terminal_app.blink_on := phase mod 2 = 0;
+       Terminal_app.blink_on := phase < 0 || phase mod 2 = 0;
        Multi.iter windows (fun s -> s.driver.content_dirty <- true)
      end);
     (* Wake for input or the next frame or UI timer, not a periodic poll. *)
