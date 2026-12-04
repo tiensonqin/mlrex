@@ -19,9 +19,16 @@ type pane_rt = {
   mutable title : string;
   mutable gesture : nativeint;      (* lazy gesture bundle, 0n until first press *)
   mutable sel : (int * int * int * int) option;  (* normalized selection sx,sy,ex,ey *)
+  mutable cw : int;                 (* cell metrics last sent to the terminal model *)
+  mutable ch : int;
+  mutable pane_font_size : int;     (* owning window's current terminal font size *)
 }
 
 let registry : (int, pane_rt) Hashtbl.t = Hashtbl.create 8
+
+let font_size_min = 8
+let font_size_max = 32
+let font_size_default = 13
 
 
 (* shell integration: write an embedded zshrc once per run; spawn_pane
@@ -48,10 +55,10 @@ let ensure_shell_integration () =
   Unix.putenv "MLREX_ZDOTDIR" dir
 let () = ensure_shell_integration ()
 
-let spawn_pane id cols rows =
+let spawn_pane ?(font_size = font_size_default) id cols rows =
   let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
   let fd, pid = Mlterm.Pty.spawn ~shell ~cols ~rows in
-  let rt = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true; title = ""; gesture = 0n; sel = None } in
+  let rt = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true; title = ""; gesture = 0n; sel = None; cw = 0; ch = 0; pane_font_size = font_size } in
   Hashtbl.replace registry id rt;
   rt
 
@@ -88,6 +95,7 @@ type tab = {
   mutable custom_title : string;   (* user rename; takes precedence when non-empty *)
   root : node;
   focus : int;                           (* focused pane id *)
+  zoomed_pane : int;                     (* pane filling the content area, 0 = not zoomed *)
   mutable activity : bool;               (* output arrived while unfocused *)
 }
 
@@ -96,6 +104,7 @@ type model = {
   active : int;                          (* index into tabs *)
   next_id : int;
   version : int;
+  font_size : int;                       (* per-window terminal font size in px *)
   palette_open : bool;
   palette_query : string;
   palette_rename : bool;
@@ -123,6 +132,11 @@ type action =
   | Close_pane
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
   | Balance
+  | Zoom_toggle
+  | Resize_divider of string             (* "left" "right" "up" "down" *)
+  | Clear_screen
+  | Font_size of int                     (* absolute size, px *)
+  | Font_size_step of int                (* relative size step, px *)
   | Focus_pane of int
   | Collapse_now of int
   | Undo_close
@@ -159,10 +173,11 @@ let first_pane = function
 let initial =
   let root = Leaf 1 in
   ignore (spawn_pane 1 100 30);
-  { tabs = [ { tab_id = 1; title = "shell"; custom_title = ""; root; focus = 1; activity = false } ];
+  { tabs = [ { tab_id = 1; title = "shell"; custom_title = ""; root; focus = 1; zoomed_pane = 0; activity = false } ];
     active = 0;
     next_id = 2;
     version = 0;
+    font_size = 13;
     palette_open = false;
     palette_query = "";
     palette_rename = false;
@@ -250,14 +265,14 @@ let write_to_focused m bytes =
 let split_at_focus ?(before = false) horizontal m =
   let t = active_tab m in
   let id = m.next_id in
-  ignore (spawn_pane id 80 24);
+  ignore (spawn_pane ~font_size:m.font_size id 80 24);
   let anim = { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
   let replacement =
     if before then Split (horizontal, anim, Leaf id, Leaf t.focus)
     else Split (horizontal, anim, Leaf t.focus, Leaf id)
   in
   let root = map_leaf t.focus (fun () -> replacement) t.root in
-  let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id } else x) m.tabs in
+  let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id; zoomed_pane = 0 } else x) m.tabs in
   { m with tabs; next_id = id + 1; version = m.version + 1 }
 
 let close_focused_pane m =
@@ -269,7 +284,11 @@ let close_focused_pane m =
     | None -> m
     | Some root ->
       let focus = first_pane root in
-      let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus } else x) m.tabs in
+      let tabs = List.mapi (fun i x ->
+        if i = m.active then
+          let zoomed_pane = if x.zoomed_pane = t.focus then 0 else x.zoomed_pane in
+          { x with root; focus; zoomed_pane }
+        else x) m.tabs in
       { m with tabs; version = m.version + 1 }
   end
 
@@ -286,16 +305,16 @@ let close_active_tab m =
   | [] ->
     (* no tabs left: spawn a fresh one so the window is never empty *)
     let id = m.next_id in
-    ignore (spawn_pane id 100 30);
-    { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; activity = false } ];
+    ignore (spawn_pane ~font_size:m.font_size id 100 30);
+    { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; zoomed_pane = 0; activity = false } ];
              active = 0; next_id = id + 1; version = m.version + 1 }
   | _ ->
     { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
 
 let new_tab m =
   let id = m.next_id in
-  ignore (spawn_pane id 100 30);
-  let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; activity = false } in
+  ignore (spawn_pane ~font_size:m.font_size id 100 30);
+  let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; zoomed_pane = 0; activity = false } in
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            next_id = id + 1; version = m.version + 1 }
 
@@ -318,6 +337,15 @@ let commands : cmd list = [
   { cmd_name = "Focus Pane Up"; cmd_hint = "cmd-ctrl-up"; cmd_tag = "focusup" };
   { cmd_name = "Focus Pane Down"; cmd_hint = "cmd-ctrl-down"; cmd_tag = "focusdown" };
   { cmd_name = "Balance Panes"; cmd_hint = "equalize splits"; cmd_tag = "balance" };
+  { cmd_name = "Zoom Pane"; cmd_hint = "cmd-shift-return"; cmd_tag = "zoom" };
+  { cmd_name = "Clear Screen"; cmd_hint = "cmd-k"; cmd_tag = "clearscreen" };
+  { cmd_name = "Increase Font Size"; cmd_hint = "cmd-="; cmd_tag = "fontbigger" };
+  { cmd_name = "Decrease Font Size"; cmd_hint = "cmd--"; cmd_tag = "fontsmaller" };
+  { cmd_name = "Reset Font Size"; cmd_hint = "cmd-0"; cmd_tag = "fontreset" };
+  { cmd_name = "Move Divider Left"; cmd_hint = "ctrl-alt-left"; cmd_tag = "resizeleft" };
+  { cmd_name = "Move Divider Right"; cmd_hint = "ctrl-alt-right"; cmd_tag = "resizeright" };
+  { cmd_name = "Move Divider Up"; cmd_hint = "ctrl-alt-up"; cmd_tag = "resizeup" };
+  { cmd_name = "Move Divider Down"; cmd_hint = "ctrl-alt-down"; cmd_tag = "resizedown" };
   { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
   { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
   { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
@@ -342,6 +370,15 @@ let cmd_action = function
   | "focusup" -> Focus_dir "up"
   | "focusdown" -> Focus_dir "down"
   | "balance" -> Balance
+  | "zoom" -> Zoom_toggle
+  | "clearscreen" -> Clear_screen
+  | "fontbigger" -> Font_size_step 1
+  | "fontsmaller" -> Font_size_step (-1)
+  | "fontreset" -> Font_size font_size_default
+  | "resizeleft" -> Resize_divider "left"
+  | "resizeright" -> Resize_divider "right"
+  | "resizeup" -> Resize_divider "up"
+  | "resizedown" -> Resize_divider "down"
   | _ -> Dead
 
 (* subsequence fuzzy match, case-insensitive *)
@@ -390,6 +427,92 @@ let pane_at x y =
     if xi >= px && xi < px + w && yi >= py && yi < py + h then found := Some id) pane_rects;
   !found
 
+let toggle_zoom m =
+  let t = active_tab m in
+  let zoomed_pane = if t.zoomed_pane = 0 then t.focus else 0 in
+  let tabs = List.mapi (fun i x -> if i = m.active then { x with zoomed_pane } else x) m.tabs in
+  { m with tabs; version = m.version + 1 }
+
+let set_font_size size m =
+  let size = max font_size_min (min font_size_max size) in
+  if size = m.font_size then m
+  else begin
+    (* Remember the owning window's size on each pane runtime too: the
+       global pump resizes terminals pane-by-pane, while redraws use the
+       per-window model value. *)
+    let rec tag_runtime = function
+      | Leaf id ->
+        (match Hashtbl.find_opt registry id with
+         | Some rt -> rt.pane_font_size <- size
+         | None -> ())
+      | Split (_, _, a, b) -> tag_runtime a; tag_runtime b
+    in
+    List.iter (fun (t : tab) -> tag_runtime t.root) m.tabs;
+    { m with font_size = size; version = m.version + 1 }
+  end
+
+let clear_focused_screen m =
+  match active_pane_rt m with
+  | Some rt when rt.alive ->
+    (* Feed the erase sequence to the terminal model itself.  This is a
+       local clear, not shell input: sending it to the pty would depend on
+       the foreground program echoing it back. *)
+    Mlterm.write rt.term (Bytes.of_string "\x1b[2J\x1b[3J\x1b[H");
+    Mlterm.scroll_bottom rt.term;
+    rt.sel <- None;
+    { m with version = m.version + 1 }
+  | _ -> m
+
+(* Ancestor splits on the path to a leaf, innermost first.  [step_first]
+   says whether the leaf is inside the first child of that split. *)
+type divider_step = { step_anim : anim; step_horiz : bool; step_first : bool }
+
+let divider_path target node =
+  let rec go acc = function
+    | Leaf id -> if id = target then Some acc else None
+    | Split (horiz, anim, a, b) ->
+      (match go ({ step_anim = anim; step_horiz = horiz; step_first = true } :: acc) a with
+       | Some _ as r -> r
+       | None -> go ({ step_anim = anim; step_horiz = horiz; step_first = false } :: acc) b)
+  in
+  go [] node
+
+(* Move the focused pane's nearest divider in the requested direction,
+   preferring the boundary on that side and falling back to the inward
+   boundary at the edge.  Only the spring target changes; [cur] keeps
+   interpolating in the frame pump, matching pointer drags after release. *)
+let resize_focused_divider dir m =
+  let t = active_tab m in
+  match divider_path t.focus t.root with
+  | None -> m
+  | Some steps ->
+    let want_horiz, want_first, delta =
+      match dir with
+      | "right" -> true, true, 0.05
+      | "left" -> true, false, -0.05
+      | "down" -> false, true, 0.05
+      | _ -> false, false, -0.05
+    in
+    let usable s = s.step_horiz = want_horiz && s.step_anim.closing_pane = 0 in
+    let candidate =
+      match List.find_opt (fun s -> usable s && s.step_first = want_first) steps with
+      | Some _ as r -> r
+      | None ->
+        (* Edge panes have no divider beyond them in the requested
+           direction; move their nearest inward divider instead, so a
+           two-pane split responds no matter which side is focused. *)
+        List.find_opt usable steps
+    in
+    (match candidate with
+     | None -> m
+     | Some s ->
+       let target = Float.min 0.9 (Float.max 0.1 (s.step_anim.target +. delta)) in
+       if target = s.step_anim.target then m
+       else begin
+         s.step_anim.target <- target;
+         { m with version = m.version + 1 }
+       end)
+
 let rec update_inner model action =
   match action with
   | Pumped n ->
@@ -432,6 +555,11 @@ let rec update_inner model action =
          | Some t when t <> "" -> write_to_focused model (Bytes.of_string t); model
          | _ -> model)
       | "d" -> split_at_focus (not mods.shift) model
+      | "k" -> update_inner model Clear_screen
+      | "return" when mods.shift -> update_inner model Zoom_toggle
+      | "=" | "+" -> update_inner model (Font_size_step 1)
+      | "-" | "_" -> update_inner model (Font_size_step (-1))
+      | "0" -> update_inner model (Font_size font_size_default)
       | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
       | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
       | "left" when mods.ctrl && mods.shift -> update_inner model (Move_tab (-1))
@@ -445,7 +573,10 @@ let rec update_inner model action =
       | "up" when mods.alt -> split_at_focus ~before:true false model
       | "down" when mods.alt -> split_at_focus false model
       | _ -> model
-    end else if model.palette_open then begin
+    end else if mods.ctrl && mods.alt &&
+              (name = "left" || name = "right" || name = "up" || name = "down") then
+      update_inner model (Resize_divider name)
+    else if model.palette_open then begin
       match name with
       | "escape" -> { model with palette_open = false; palette_query = ""; palette_rename = false; version = model.version + 1 }
       | "backspace" ->
@@ -566,7 +697,11 @@ let rec update_inner model action =
      | None -> model
      | Some root ->
        let focus = if t.focus = id then first_pane root else t.focus in
-       let tabs = List.mapi (fun i x -> if i = model.active then { x with root; focus } else x) model.tabs in
+       let tabs = List.mapi (fun i x ->
+         if i = model.active then
+           let zoomed_pane = if x.zoomed_pane = id then 0 else x.zoomed_pane in
+           { x with root; focus; zoomed_pane }
+         else x) model.tabs in
        { model with tabs; version = model.version + 1 })
   | Tick -> { model with version = model.version + 1 }
   | Scroll_rows n ->
@@ -593,7 +728,7 @@ let rec update_inner model action =
          | None -> model.active
        in
        let id = model.next_id in
-       ignore (spawn_pane id 80 24);
+       ignore (spawn_pane ~font_size:model.font_size id 80 24);
        (* best-effort cwd restore: the shell starts in ~; cd over *)
        (match Hashtbl.find_opt registry id with
         | Some rt when cwd <> "" ->
@@ -601,7 +736,7 @@ let rec update_inner model action =
         | _ -> ());
        let tx = List.nth model.tabs idx in
        let root = insert_at path horizontal (Leaf id) tx.root in
-       let tabs = List.mapi (fun i x -> if i = idx then { x with root; focus = id } else x) model.tabs in
+       let tabs = List.mapi (fun i x -> if i = idx then { x with root; focus = id; zoomed_pane = 0 } else x) model.tabs in
        { model with tabs; active = idx; next_id = id + 1; version = model.version + 1 })
   | Balance ->
     let rec reset = function
@@ -610,6 +745,11 @@ let rec update_inner model action =
     in
     reset (active_tab model).root;
     { model with version = model.version + 1 }
+  | Zoom_toggle -> toggle_zoom model
+  | Resize_divider dir -> resize_focused_divider dir model
+  | Clear_screen -> clear_focused_screen model
+  | Font_size size -> set_font_size size model
+  | Font_size_step step -> set_font_size (model.font_size + step) model
   | Focus_dir dir ->
     let t = active_tab model in
     (match Hashtbl.find_opt pane_rects t.focus with
@@ -653,11 +793,20 @@ let rec update_inner model action =
    pixel rect during layout; resizing terminals to fit happens here,
    driven by the layout pass writing into this table. *)
 let window_px = ref (900, 600)
-(* measured: Menlo 13px advance is 7.83px, line height ~15.1 — hardcoded
-   integer cells drift the cursor off the text grid on long lines *)
-let cell_w = 7.83
-let cell_h_px = 16
-let cell_w_px = 8  (* nominal grid advance for column counting *)
+
+(* The reducer's latest model is also the frame pump's view of the active
+   tab layout. *)
+let latest_model : model option ref = ref None
+
+(* Menlo's advance is ~0.6023em.  Keep the fractional pixel advance for
+   pointer/cell conversion, but pass a sensibly rounded integer advance to
+   the terminal model; at the 13px default this preserves the original
+   7.83px / 8px / 16px metrics. *)
+let metrics_for_font size =
+  let cell_w = 0.6023 *. float_of_int size in
+  let cell_h_px = size + 3 in
+  let cell_w_px = max 1 (int_of_float (Float.round cell_w)) in
+  (cell_w, cell_h_px, cell_w_px)
 
 
 (* The layout is deterministic: the window is window_px minus the 24px
@@ -671,7 +820,7 @@ type div_lane = { div_anim : anim; div_horiz : bool; div_x : int; div_y : int;
                   div_w : int; div_h : int; div_origin : int; div_extent : int }
 let divider_lanes : div_lane list ref = ref []
 
-let compute_rects node =
+let compute_rects ?(zoomed_pane = 0) node =
   let wx, wy = !window_px in
   let total_w = max 0 wx and total_h = max 0 (wy - 34) in
   Hashtbl.reset pane_rects;
@@ -697,7 +846,10 @@ let compute_rects node =
         go x (y + h1 + 1) w (max 0 (h - h1 - 1)) b
       end
   in
-  go 0 34 total_w total_h node
+  if zoomed_pane <> 0 then
+    Hashtbl.replace pane_rects zoomed_pane (0, 34, total_w, total_h)
+  else
+    go 0 34 total_w total_h node
 
 let divider_at x y =
   let xi, yi = int_of_float x, int_of_float y in
@@ -708,17 +860,19 @@ let sync_sizes () =
   Hashtbl.iter (fun id rt ->
     match Hashtbl.find_opt pane_rects id with
     | Some (_, _, w, h) when w > 0 && h > 0 ->
+      let cell_w, cell_h_px, cell_w_px = metrics_for_font rt.pane_font_size in
       let cols, rows = Mlterm.size rt.term in
       let want_cols = max 8 (int_of_float (float w /. cell_w)) and want_rows = max 2 (h / cell_h_px) in
-      if want_cols <> cols || want_rows <> rows then begin
+      if want_cols <> cols || want_rows <> rows || rt.cw <> cell_w_px || rt.ch <> cell_h_px then begin
         Mlterm.resize rt.term ~cols:want_cols ~rows:want_rows ~cw:cell_w_px ~ch:cell_h_px;
-        Mlterm.Pty.resize rt.fd ~cols:want_cols ~rows:want_rows
+        rt.cw <- cell_w_px;
+        rt.ch <- cell_h_px;
+        if want_cols <> cols || want_rows <> rows then
+          Mlterm.Pty.resize rt.fd ~cols:want_cols ~rows:want_rows
       end
     | _ -> ()) registry
 
 (* ---------- per-frame pump ---------- *)
-
-let latest_model : model option ref = ref None
 
 (* active divider drag: the split's anim, axis, grab position and ratio *)
 let drag_state : (anim * bool * float * float) option ref = ref None
@@ -798,7 +952,7 @@ let pump_global () =
   (match !latest_model with
    | Some m ->
      let t = active_tab m in
-     compute_rects t.root;
+     compute_rects ~zoomed_pane:t.zoomed_pane t.root;
      sync_sizes ()
    | None -> ());
   let total = ref 0 in
@@ -879,7 +1033,7 @@ let runs_of_row ?(cursor_x = -1) ?(sel = None) cells =
   flush ();
   List.rev !runs
 
-let row_view ?(sel = None) cells cell_h cursor_x =
+let row_view ?(sel = None) ~font_size cells cell_h cursor_x =
   let runs = runs_of_row ~cursor_x ~sel cells in
   row ~height:cell_h
     (List.map (fun (key, txt) ->
@@ -906,7 +1060,7 @@ let row_view ?(sel = None) cells cell_h cursor_x =
          ~font_weight:(if bold then 700 else 400)
          ~font_style:(if italic then `italic else `normal)
          ?text_decoration:(let d = String.trim deco in if d = "" then None else Some d)
-         ~font_family:"Menlo" ~font_size:"13" ~white_space:`pre_wrap [])
+         ~font_family:"Menlo" ~font_size:(string_of_int font_size) ~white_space:`pre_wrap [])
        runs)
 
 (* pixel position inside the pane's text grid -> viewport cell *)
@@ -915,6 +1069,12 @@ let cell_at_pixel pane_id x y =
   | None -> None
   | Some (px, py, _w, _h) ->
     (* card chrome: margin 6 + border 1 + padding 9 on each side *)
+    let font_size =
+      match Hashtbl.find_opt registry pane_id with
+      | Some rt -> rt.pane_font_size
+      | None -> font_size_default
+    in
+    let cell_w, cell_h_px, _cell_w_px = metrics_for_font font_size in
     let tx = float (px + 16) and ty = float (py + 16) in
     let col = int_of_float ((x -. tx) /. cell_w) in
     let row = int_of_float ((y -. ty) /. float cell_h_px) in
@@ -1121,13 +1281,14 @@ let win_mouse_up x _y =
   ignore x;
   !acts
 
-let pane_view _send pane_id focused =
+let pane_view _send ~font_size ?(zoomed = false) pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
   | Some rt ->
     let cx, cy = Mlterm.cursor rt.term in
     let _cols, nrows = Mlterm.size rt.term in
     let cols_n, _ = Mlterm.size rt.term in
+    let _cell_w, cell_h_px, _cell_w_px = metrics_for_font font_size in
     let rows = List.init nrows (fun y ->
       let cells = Mlterm.row rt.term y in
       let row_sel = match rt.sel with
@@ -1137,23 +1298,23 @@ let pane_view _send pane_id focused =
           if e0 > s0 then Some (s0, e0) else None
         | _ -> None
       in
-      row_view ~sel:row_sel cells cell_h_px (if y = cy && focused then cx else -1))
+      row_view ~sel:row_sel ~font_size cells cell_h_px (if y = cy && focused then cx else -1))
     in
     column ~grow:1. ~margin:6
       ~background:(if focused then default_bg else "#14151f")
       ~corner_radius:8
       ~shadow:"0 10 30 0 #000000cc"
-      ~border_color:(if focused then "#3d4266" else card_border)
+      ~border_color:(if zoomed then "#6878e8" else if focused then "#3d4266" else card_border)
       ~border_width:1
       ~padding:9
       rows
 
 (* The split tree lays out recursively: each split is a row or column
    dividing space by ratio, with a 1px divider between. *)
-let rec node_view send focus_id = function
-  | Leaf id -> pane_view send id (id = focus_id)
+let rec node_view send ~font_size focus_id = function
+  | Leaf id -> pane_view send ~font_size id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
-    let va = node_view send focus_id a and vb = node_view send focus_id b in
+    let va = node_view send ~font_size focus_id a and vb = node_view send ~font_size focus_id b in
     (* divider drag is routed at the window level; the visual lane is a
        transparent strip in the gap between cards *)
     let divider =
@@ -1214,8 +1375,15 @@ let strip_view m _send : t =
     text ~value:"+" ~foreground:"#6a6d84" ~font_size:"15"
       ~padding_horizontal:9 ~padding_vertical:2 ~white_space:`nowrap []
   in
+  let zoom_badge =
+    if (active_tab m).zoomed_pane = 0 then []
+    else
+      [ row ~grow:1. [];
+        text ~value:"ZOOM" ~foreground:"#7f8cff" ~font_size:"10"
+          ~padding_horizontal:8 ~white_space:`nowrap [] ]
+  in
   row ~height:34 ~cross:`center ~padding_horizontal:4
-    ([ row ~width:70 [] ] @ tabs @ [ new_btn ])
+    ([ row ~width:70 [] ] @ tabs @ [ new_btn ] @ zoom_badge)
 
 let palette_view m send : t list =
   if not m.palette_open then []
@@ -1245,10 +1413,16 @@ let view _ctx model_s send : t =
     [ reactive
         (fun m ->
            let t = active_tab m in
+           let content =
+             if t.zoomed_pane <> 0 && pane_exists t.zoomed_pane t.root then
+               pane_view send ~font_size:m.font_size ~zoomed:true t.zoomed_pane true
+             else
+               node_view send ~font_size:m.font_size t.focus t.root
+           in
            column ~grow:1.
              [ strip_view m send;
                overlay ~grow:1.
-                 [ node_view send t.focus t.root;
+                 [ content;
                    row ~grow:1. (palette_view m send) ] ])
         model_s ]
 

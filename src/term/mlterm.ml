@@ -43,6 +43,29 @@ let row t y =
       { text; wide; fg_tag; fg; bg_tag; bg; attrs })
     (row_raw t y)
 
+(* ---- mouse reporting, bracketed paste, hyperlinks ---- *)
+
+(* one encoder per terminal; syncs tracking mode/format from the
+   terminal before each encode, so output is empty unless the shell
+   application enabled mouse reporting *)
+type mouse_encoder
+
+external mouse_encoder_create : unit -> mouse_encoder = "mlterm_mouse_encoder_create"
+
+(* action: 0 press, 1 release, 2 motion. button: 0 none, 1 left,
+   2 right, 3 middle, 4 wheel-up, 5 wheel-down (GhosttyMouseButton).
+   x,y are viewport cell coordinates. mods: shift=1 ctrl=2 alt=4 super=8. *)
+external mouse_encode :
+  mouse_encoder -> t -> action:int -> button:int -> x:int -> y:int -> mods:int -> string
+  = "mlterm_mouse_encode_bytecode" "mlterm_mouse_encode"
+
+(* true when the application enabled bracketed paste mode (2004):
+   pasted text must then be wrapped in ESC[200~ ... ESC[201~ *)
+external bracketed_paste : t -> bool = "mlterm_bracketed_paste"
+
+(* the OSC8 hyperlink URI of viewport cell (x,y), or "" when none *)
+external hyperlink_uri : t -> x:int -> y:int -> string = "mlterm_hyperlink_uri"
+
 module Pty = Mlpty
 
 

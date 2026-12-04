@@ -73,6 +73,22 @@ extern int32_t ghostty_grid_ref_cell(g_grid_ref *ref, uint64_t *out);
 extern int32_t ghostty_grid_ref_style(g_grid_ref *ref, g_style *out);
 extern int32_t ghostty_terminal_scroll_viewport(uintptr_t t, void *v);
 
+/* mouse encoder API (opaque handles) */
+extern int32_t ghostty_mouse_encoder_new(uintptr_t alloc, uintptr_t *out);
+extern void ghostty_mouse_encoder_free(uintptr_t enc);
+extern void ghostty_mouse_encoder_setopt(uintptr_t enc, int32_t opt, const void *value);
+extern void ghostty_mouse_encoder_setopt_from_terminal(uintptr_t enc, uintptr_t term);
+extern int32_t ghostty_mouse_encoder_encode(uintptr_t enc, uintptr_t ev, uint8_t *buf, uintptr_t len, uintptr_t *written);
+extern int32_t ghostty_mouse_event_new(uintptr_t alloc, uintptr_t *out);
+extern void ghostty_mouse_event_free(uintptr_t ev);
+extern void ghostty_mouse_event_set_action(uintptr_t ev, int32_t action);
+extern void ghostty_mouse_event_set_button(uintptr_t ev, int32_t button);
+extern void ghostty_mouse_event_clear_button(uintptr_t ev);
+extern void ghostty_mouse_event_set_mods(uintptr_t ev, uint16_t mods);
+typedef struct { float x, y; } g_mouse_pos;
+extern void ghostty_mouse_event_set_position(uintptr_t ev, g_mouse_pos pos);
+extern int32_t ghostty_grid_ref_hyperlink_uri(const void *ref, uint8_t *buf, uintptr_t len, uintptr_t *written);
+
 /* result codes: 0 = success (verify against the dylib at runtime) */
 
 /* ---- terminal object ---- */
@@ -351,4 +367,187 @@ CAMLprim value mlterm_scroll(value vt, value tag, value rows) {
   v.value[1] = 0;
   ghostty_terminal_scroll_viewport(t->h, &v);
   CAMLreturn(Val_unit);
+}
+
+/* ---- mouse reporting ----
+
+   One mouse_encoder object per terminal on the OCaml side. It bundles a
+   GhosttyMouseEncoder plus a reusable GhosttyMouseEvent. Before every
+   encode the tracking mode and output format are synced from the
+   terminal (setopt_from_terminal), so when the shell application has not
+   enabled mouse reporting the encoder emits nothing.
+
+   Cell coordinates are converted to surface pixels by declaring a
+   geometry of 1x1-pixel cells over a cols x rows pixel screen: the event
+   position (x+0.5, y+0.5) then lands in cell (x, y) regardless of the
+   real renderer metrics. This is exact because the encoder only ever
+   divides pixels by the cell size. */
+
+typedef struct {
+  uintptr_t enc;
+  uintptr_t ev;
+} ml_mouse_enc;
+
+#define Ml_mouse_enc_val(v) (*(ml_mouse_enc **)Data_custom_val(v))
+
+static void ml_mouse_enc_finalize(value v) {
+  ml_mouse_enc *m = Ml_mouse_enc_val(v);
+  if (m) {
+    if (m->ev) ghostty_mouse_event_free(m->ev);
+    if (m->enc) ghostty_mouse_encoder_free(m->enc);
+    free(m);
+  }
+}
+
+static struct custom_operations ml_mouse_enc_ops = {
+  "mlrex.ghostty_mouse_encoder",
+  ml_mouse_enc_finalize,
+  custom_compare_default,
+  custom_hash_default,
+  custom_serialize_default,
+  custom_deserialize_default,
+  custom_compare_ext_default,
+  custom_fixed_length_default
+};
+
+CAMLprim value mlterm_mouse_encoder_create(value unit) {
+  CAMLparam1(unit);
+  CAMLlocal1(v);
+  ml_mouse_enc *m = calloc(1, sizeof(ml_mouse_enc));
+  if (!m) caml_failwith("mouse_encoder_create: out of memory");
+  if (ghostty_mouse_encoder_new(0, &m->enc) != 0 || !m->enc) {
+    free(m);
+    caml_failwith("mouse_encoder_create: ghostty_mouse_encoder_new failed");
+  }
+  if (ghostty_mouse_event_new(0, &m->ev) != 0 || !m->ev) {
+    ghostty_mouse_encoder_free(m->enc);
+    free(m);
+    caml_failwith("mouse_encoder_create: ghostty_mouse_event_new failed");
+  }
+  /* dedupe motion events within the same cell, per the library docs */
+  bool track = true;
+  ghostty_mouse_encoder_setopt(m->enc, 4 /* TRACK_LAST_CELL */, &track);
+  v = caml_alloc_custom(&ml_mouse_enc_ops, sizeof(ml_mouse_enc *), 0, 1);
+  Ml_mouse_enc_val(v) = m;
+  CAMLreturn(v);
+}
+
+/* encoder size context: size u64 @0, then 8 u32 fields (screen w/h,
+   cell w/h, padding top/bottom/right/left) */
+typedef struct {
+  uint64_t size;
+  uint32_t screen_w, screen_h, cell_w, cell_h;
+  uint32_t pad_top, pad_bottom, pad_right, pad_left;
+} g_mouse_enc_size;
+
+/* encode one mouse event; returns the escape sequence or "" when the
+   terminal has mouse reporting off or the event produces no output.
+   action: 0 press, 1 release, 2 motion.  button: 0 none, 1 left,
+   2 right, 3 middle, 4/5 wheel, etc. (GhosttyMouseButton). x,y are
+   viewport cell coordinates. mods is the GhosttyMods bitmask. */
+CAMLprim value mlterm_mouse_encode(value venc, value vt, value vaction, value vbutton,
+                                   value vx, value vy, value vmods) {
+  CAMLparam5(venc, vt, vaction, vbutton, vx);
+  CAMLxparam2(vy, vmods);
+  CAMLlocal1(out);
+  ml_mouse_enc *m = Ml_mouse_enc_val(venc);
+  mlterm *t = Mlterm_val(vt);
+
+  /* sync tracking mode and output format from terminal state */
+  ghostty_mouse_encoder_setopt_from_terminal(m->enc, t->h);
+
+  /* geometry: 1x1 px cells over a cols x rows px screen */
+  uint16_t cols = 0, rows = 0;
+  ghostty_terminal_get(t->h, DATA_COLS, (uintptr_t)&cols);
+  ghostty_terminal_get(t->h, DATA_ROWS, (uintptr_t)&rows);
+  if (!cols) cols = 80;
+  if (!rows) rows = 24;
+  g_mouse_enc_size sz;
+  memset(&sz, 0, sizeof sz);
+  sz.size = sizeof sz;
+  sz.screen_w = cols;
+  sz.screen_h = rows;
+  sz.cell_w = 1;
+  sz.cell_h = 1;
+  ghostty_mouse_encoder_setopt(m->enc, 2 /* SIZE */, &sz);
+
+  /* populate the event */
+  ghostty_mouse_event_set_action(m->ev, (int32_t)Int_val(vaction));
+  int button = Int_val(vbutton);
+  if (button == 0)
+    ghostty_mouse_event_clear_button(m->ev);
+  else
+    ghostty_mouse_event_set_button(m->ev, (int32_t)button);
+  ghostty_mouse_event_set_mods(m->ev, (uint16_t)Int_val(vmods));
+  g_mouse_pos pos = { (float)Int_val(vx) + 0.5f, (float)Int_val(vy) + 0.5f };
+  ghostty_mouse_event_set_position(m->ev, pos);
+
+  uint8_t buf[128];
+  uintptr_t written = 0;
+  int32_t rc = ghostty_mouse_encoder_encode(m->enc, m->ev, buf, sizeof buf, &written);
+  if (rc != 0 || written == 0) {
+    out = caml_alloc_string(0);
+  } else {
+    out = caml_alloc_string(written);
+    memcpy(Bytes_val(out), buf, written);
+  }
+  CAMLreturn(out);
+}
+CAMLprim value mlterm_mouse_encode_bytecode(value *argv, int argn) {
+  (void)argn;
+  return mlterm_mouse_encode(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6]);
+}
+
+/* ---- bracketed paste ----
+
+   terminal mode query: GhosttyTerminalModeConfig is a frozen-layout
+   struct {GhosttyMode mode u16 @0, bool value @2} (padded to 4).
+   GHOSTTY_TERMINAL_DATA_MODE = 37. The packed mode is the mode number in
+   bits 0-14 with bit 15 set for ANSI modes; bracketed paste is DEC
+   private mode 2004, so the packed value is plain 2004. */
+
+#define DATA_MODE 37
+#define MODE_BRACKETED_PASTE 2004
+
+CAMLprim value mlterm_bracketed_paste(value vt) {
+  CAMLparam1(vt);
+  mlterm *t = Mlterm_val(vt);
+  uint8_t cfg[4];
+  memset(cfg, 0, sizeof cfg);
+  *(uint16_t *)(cfg + 0) = MODE_BRACKETED_PASTE;
+  int32_t rc = ghostty_terminal_get(t->h, DATA_MODE, (uintptr_t)cfg);
+  CAMLreturn(Val_bool(rc == 0 && cfg[2] != 0));
+}
+
+/* ---- hyperlink extraction ----
+
+   build a viewport grid ref for cell (x, y) and read the OSC8 hyperlink
+   URI, if any. Returns "" when the cell has no hyperlink. */
+
+CAMLprim value mlterm_hyperlink_uri(value vt, value vx, value vy) {
+  CAMLparam3(vt, vx, vy);
+  CAMLlocal1(out);
+  mlterm *t = Mlterm_val(vt);
+  g_grid_ref ref;
+  memset(&ref, 0, sizeof ref);
+  ref.size = sizeof ref;
+  g_point p;
+  memset(&p, 0, sizeof p);
+  p.tag = 1; /* viewport */
+  p.x = (uint16_t)Int_val(vx);
+  p.y = (uint32_t)Int_val(vy);
+  if (ghostty_terminal_grid_ref(t->h, p, &ref) != 0)
+    CAMLreturn(caml_alloc_string(0));
+
+  uintptr_t need = 0;
+  int32_t rc = ghostty_grid_ref_hyperlink_uri(&ref, NULL, 0, &need);
+  if (need == 0)
+    CAMLreturn(caml_alloc_string(0));
+  out = caml_alloc_string(need);
+  uintptr_t written = 0;
+  rc = ghostty_grid_ref_hyperlink_uri(&ref, (uint8_t *)Bytes_val(out), need, &written);
+  if (rc != 0)
+    CAMLreturn(caml_alloc_string(0));
+  (void)written; /* buffer sized exactly, written == need */
+  CAMLreturn(out);
 }

@@ -912,7 +912,16 @@ let handle_sdl_event e =
             | Input.Other n ->
               (match Input.char_of_scancode n with
                | Some c -> String.make 1 c
-               | None -> "")
+               | None ->
+                 (* Input.char_of_scancode covers letters and digits only;
+                    terminal accelerators also need the punctuation keys and
+                    their keypad equivalents (SDL/USB scancodes). *)
+                 (match n with
+                  | 45 | 86 -> "-"   (* minus, keypad minus *)
+                  | 46 | 103 -> "="  (* equals, keypad equals *)
+                  | 87 -> "+"        (* keypad plus *)
+                  | 98 -> "0"        (* keypad zero *)
+                  | _ -> ""))
           in
           if name <> "" then
             ignore (Lui_app.send s.driver.app

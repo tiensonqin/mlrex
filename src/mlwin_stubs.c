@@ -7,6 +7,7 @@
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
 #include <caml/memory.h>
+#include <string.h>
 
 #define NSWindowStyleMaskFullSizeContentView (1UL << 15)
 
@@ -140,4 +141,25 @@ CAMLprim value mlwin_mouse_screen(value unit) {
   Store_field(t, 0, caml_copy_double(p.x));
   Store_field(t, 1, caml_copy_double(p.y));
   CAMLreturn(t);
+}
+
+/* Cursor shapes: SDL owns cursor state for its windows, but its public
+   API doesn't cover the splitResize variants; push NSCursor directly.
+   The app calls this from its window-level mouse router on hover change. */
+CAMLprim value mlwin_set_cursor(value name) {
+  const char *n = String_val(name);
+  id cls = (id)objc_getClass("NSCursor");
+  id cur = 0;
+  if (!strcmp(n, "resize-x"))
+    cur = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("resizeLeftRightCursor"));
+  else if (!strcmp(n, "resize-y"))
+    cur = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("resizeUpDownCursor"));
+  else if (!strcmp(n, "ibeam"))
+    cur = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("IBeamCursor"));
+  else if (!strcmp(n, "hand"))
+    cur = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("pointingHandCursor"));
+  else
+    cur = ((id (*)(id, SEL))objc_msgSend)(cls, sel_registerName("arrowCursor"));
+  if (cur) ((void (*)(id, SEL))objc_msgSend)(cur, sel_registerName("set"));
+  return Val_unit;
 }
