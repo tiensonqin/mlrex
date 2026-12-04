@@ -140,10 +140,29 @@ strip. Floating panes continue to persist as they do today.
 - The binary split tree remains the model within a column's vertical stack
   only; the implementation can reuse most of the split-tree rendering with
   a strip wrapper, rather than inventing a second layout engine.
-- Out of scope (v1): minimap/edge indicators, per-column resize, vertical
-  scrolling strips (the strip is horizontal only; vertical arrangement is
-  the in-column stack), drag-to-reorder with the mouse, rubber-banding
-  beyond strip ends (spring snap only).
+### Strip direction
+
+The strip has a **direction**: horizontal (columns, the default) or
+vertical (rows). In vertical mode the layout mirrors the horizontal
+semantics exactly:
+
+- Rows are uniform height and extend beyond the bottom edge.
+- Splitting down inside a row creates a new row below it; splitting
+  right inside a row stacks horizontally within the row.
+- The viewport is a vertical pixel offset; focus-follow, spring
+  animation, peek keys (`cmd+alt+up/down` scroll one row), wheel
+  interaction (vertical wheel/trackpad pans the strip; horizontal wheel
+  pans nothing in vertical mode since scrollback uses the dominant
+  axis), row open/close animations, undo-close, and mode switching all
+  mirror the horizontal behavior.
+- Direction is per tab, session-persisted, and configurable via
+  `default_layout_direction` in `~/.mlrex/config.json` (`horizontal` |
+  `vertical`); a palette command "Toggle Strip Direction" flips it for
+  the focused tab.
+
+- Out of scope (v1): minimap/edge indicators, per-column resize,
+  drag-to-reorder with the mouse, rubber-banding beyond strip ends
+  (spring snap only).
 
 ## Alternatives considered
 
