@@ -43,6 +43,25 @@ def panels(output):
     return [s.split("win=0 frame=", 1)[0] for s in output.split("inspect active=")[1:]]
 
 
+def test_palette(shell, log):
+    out, _ = run(["palette", "inspect", "move:300:180", "wheel:-75", "inspect",
+                  "type:New Tab", "inspect", "press:200:145", "up:200:145", "inspect"], shell, log)
+    opened, scrolled, filtered, chosen = panels(out)
+
+    def vertical_span(snapshot, tag):
+        _, y, _, h = map(float, re.search(rf"^rect palette-{tag} (.*)$", snapshot, re.M)[1].split())
+        return y, y + h
+
+    first, end = vertical_span(opened, "newtab")
+    assert 28 <= end - first <= 32 and end < vertical_span(opened, "closetab")[0]
+    top, bottom = vertical_span(opened, "results")
+    assert top == first and bottom <= 340 and vertical_span(opened, "killserver")[0] > bottom
+    last, end = vertical_span(scrolled, "killserver")
+    assert top <= last < end <= bottom and vertical_span(scrolled, "results") == (top, bottom)
+    assert vertical_span(filtered, "newtab") == vertical_span(filtered, "results")
+    assert "tabs=2" in chosen and "rect palette-results" not in chosen, chosen
+
+
 def test(shell, log):
     out, _ = run(["type:L", "wait", "inspect", "move:30:100", "wheel:0.25", "wheel:0.25",
                   "inspect", "wheel:1", "inspect", "press:16:73", "move:60:153",
@@ -137,5 +156,6 @@ if __name__ == "__main__":
         shell = Path(tmp) / "fixture"
         shell.write_text("#!" + sys.executable + "\n" + FIXTURE)
         shell.chmod(0o700)
+        test_palette(shell, Path(tmp) / "input")
         test(shell, Path(tmp) / "input")
     print("OK: headless terminal input, selection, tabs, panes, context menus and CJK layout")

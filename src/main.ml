@@ -954,7 +954,8 @@ let key_name : Input.key -> string = function
     (match Input.char_of_scancode n with
      | Some c -> String.make 1 c
      | None -> match n with
-       | 45 | 86 -> "-" | 46 | 103 -> "=" | 87 -> "+" | 98 -> "0"
+       | 45 | 86 -> "-" | 46 | 103 -> "=" | 47 -> "[" | 48 -> "]"
+       | 87 -> "+" | 98 -> "0"
        | _ -> "")
 
 let handle_input (s : surf) input =

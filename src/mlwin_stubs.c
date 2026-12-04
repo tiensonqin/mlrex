@@ -29,41 +29,80 @@ static void unify_one(id win) {
   ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setMovable:"), 0);
 }
 
-static void reserve_pane_shortcuts(id app) {
-  /* AppKit menu equivalents run before SDL receives the key. Keep
-     Cmd-W and Option-Cmd-M for pane commands without taking Cmd-M
-     away from the native window's Minimize item. */
-  typedef id (*msg_id)(id, SEL);
-  typedef long (*msg_len)(id, SEL);
-  id menu = ((msg_id)objc_msgSend)(app, sel_registerName("mainMenu"));
-  if (!menu) return;
-  id strcls = (id)objc_getClass("NSString");
-  id empty = ((id (*)(id, SEL, const char *))objc_msgSend)(
-      ((msg_id)objc_msgSend)(strcls, sel_registerName("alloc")),
-      sel_registerName("initWithUTF8String:"), "");
-  id items = ((msg_id)objc_msgSend)(menu, sel_registerName("itemArray"));
-  long n = ((msg_len)objc_msgSend)(items, sel_registerName("count"));
-  for (long i = 0; i < n; i++) {
-    id it = ((id (*)(id, SEL, long))objc_msgSend)(items, sel_registerName("objectAtIndex:"), i);
-    id sub = ((msg_id)objc_msgSend)(it, sel_registerName("submenu"));
-    if (!sub) continue;
-    id sitems = ((msg_id)objc_msgSend)(sub, sel_registerName("itemArray"));
-    long m = ((msg_len)objc_msgSend)(sitems, sel_registerName("count"));
-    for (long j = 0; j < m; j++) {
-      id sit = ((id (*)(id, SEL, long))objc_msgSend)(sitems, sel_registerName("objectAtIndex:"), j);
-      id ke = ((msg_id)objc_msgSend)(sit, sel_registerName("keyEquivalent"));
-      if (!ke) continue;
-      if (((msg_len)objc_msgSend)(ke, sel_registerName("length")) == 1) {
-        unsigned short c = ((unsigned short (*)(id, SEL, unsigned long))objc_msgSend)(
-            ke, sel_registerName("characterAtIndex:"), 0);
-        unsigned long modifiers = ((unsigned long (*)(id, SEL))objc_msgSend)(
-            sit, sel_registerName("keyEquivalentModifierMask"));
-        const unsigned long option_command = (1UL << 19) | (1UL << 20);
-        if (c == 'w' || (c == 'm' && modifiers == option_command))
-          ((void (*)(id, SEL, id))objc_msgSend)(sit, sel_registerName("setKeyEquivalent:"), empty);
-      }
-    }
+/* AppKit performs menu equivalents before mlrex consumes the SDL event.
+   Match the shortcut chords in Terminal_app (including Find), not menu titles or
+   an entire letter regardless of modifiers: e.g. Ctrl-Cmd-F is native
+   Full Screen, and Quit/Hide are native rather than terminal commands. */
+static BOOL reserved_equivalent(unsigned short c, unsigned long flags) {
+  enum { shift = 1 << 17, ctrl = 1 << 18, opt = 1 << 19, cmd = 1 << 20 };
+  unsigned long mods = flags & (shift | ctrl | opt | cmd);
+  /* NSMenuItem may encode Shift in the character instead of the mask. */
+  if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; mods |= shift; }
+  if (c == '{' || c == '}') { c = c == '{' ? '[' : ']'; mods |= shift; }
+  /* Reserve both the base Window > Minimize key and its alternates. */
+  if (c == 'm')
+    return mods == cmd || mods == (cmd | shift) || (mods & (cmd | opt)) == (cmd | opt);
+  /* Close_pane handles Cmd-W even with extra modifiers; don't re-enable
+     Window > Close All (Option-Cmd-W) when reserving Close. */
+  if (c == 'w') return (mods & cmd) != 0;
+  if (c == '\r' || c == 3) /* Return or keypad Enter */
+    return mods == (cmd | shift) || mods == (cmd | opt) || mods == (cmd | opt | ctrl);
+  if (c >= 0xf700 && c <= 0xf703) { /* AppKit Up, Down, Left, Right */
+    return mods == (cmd | ctrl) || mods == (cmd | opt) || mods == (ctrl | opt)
+        || (c >= 0xf702 && mods == (cmd | ctrl | shift));
   }
+  if (c > 127 || c == 0) return 0;
+  if (mods == cmd) return strchr("acdfgktv0123456789=+-_", c) != NULL;
+  if (mods == (cmd | shift)) return strchr("dgpt[]+=-_", c) != NULL;
+  return 0;
+}
+
+static id get_object(id obj, const char *name) {
+  return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(name));
+}
+
+static unsigned long get_unsigned(id obj, const char *name) {
+  return ((unsigned long (*)(id, SEL))objc_msgSend)(obj, sel_registerName(name));
+}
+
+static unsigned short single_character(id string) {
+  if (get_unsigned(string, "length") != 1) return 0;
+  return ((unsigned short (*)(id, SEL, unsigned long))objc_msgSend)(
+      string, sel_registerName("characterAtIndex:"), 0);
+}
+
+static void strip_menu_shortcuts(id menu, id empty) {
+  id items = get_object(menu, "itemArray");
+  unsigned long n = get_unsigned(items, "count");
+  for (unsigned long i = 0; i < n; i++) {
+    id item = ((id (*)(id, SEL, unsigned long))objc_msgSend)(items, sel_registerName("objectAtIndex:"), i);
+    unsigned short c = single_character(get_object(item, "keyEquivalent"));
+    if (c && reserved_equivalent(c, get_unsigned(item, "keyEquivalentModifierMask")))
+      ((void (*)(id, SEL, id))objc_msgSend)(item, sel_registerName("setKeyEquivalent:"), empty);
+    id sub = get_object(item, "submenu");
+    if (sub) strip_menu_shortcuts(sub, empty);
+  }
+}
+
+/* On recent macOS, AppKit lazily inserts a system-hotkey-backed Minimize
+   All *during* key dispatch, even if Minimize no longer has an equivalent.
+   SDL's Cocoa event pump has already translated the key before AppKit's
+   local monitors run. Suppress only the native copy of the minimize
+   chords, never mouse menu actions or keys meant for a native dialog. */
+static void guard_minimize_shortcuts(id app) {
+  static id monitor;
+  if (monitor) return;
+  const unsigned long key_down_mask = 1UL << 10; /* NSEventMaskKeyDown */
+  monitor = ((id (*)(id, SEL, unsigned long, id (^)(id)))objc_msgSend)(
+      (id)objc_getClass("NSEvent"), sel_registerName("addLocalMonitorForEventsMatchingMask:handler:"),
+      key_down_mask, ^id(id event) {
+        if (!reserved_equivalent('m', get_unsigned(event, "modifierFlags"))) return event;
+        unsigned short c = single_character(get_object(event, "charactersIgnoringModifiers"));
+        if (c != 'm' && c != 'M') return event;
+        id win = get_object(event, "window");
+        return win && win == get_object(app, "mainWindow") && !get_object(app, "modalWindow")
+            && !get_object(win, "attachedSheet") ? nil : event;
+      });
 }
 
 CAMLprim value mlwin_unify(value unit) {
@@ -75,7 +114,13 @@ CAMLprim value mlwin_unify(value unit) {
   ((msg_l)objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
   typedef void (*msg_b)(id, SEL, int);
   ((msg_b)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), 1);
-  reserve_pane_shortcuts(app);
+  id menu = get_object(app, "mainMenu");
+  if (menu) {
+    id empty = ((id (*)(id, SEL, const char *))objc_msgSend)(
+        (id)objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), "");
+    strip_menu_shortcuts(menu, empty);
+  }
+  guard_minimize_shortcuts(app);
   id wins = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
   long n = ((long (*)(id, SEL))objc_msgSend)(wins, sel_registerName("count"));
   for (long i = 0; i < n; i++) {

@@ -1,5 +1,23 @@
 # Terminal and pane input changes
 
+## macOS menu shortcuts and command palette
+
+**⌥⌘M** now reaches the focused floating pane without minimizing the app's
+windows, including on macOS versions that add **Minimize All** while
+dispatching the keystroke. The Window menu keeps its Minimize action but
+no longer owns **⌘M**. Use **Window → Minimize** or the yellow window
+button to minimize the window itself.
+Terminal shortcuts such as **⌘W**, **⌘F**, **⇧⌘P** and **⇧⌘[ / ⇧⌘]** reach
+mlrex; unbound native shortcuts such as **⌘H** and **⌘Q** still work.
+To exercise the native menu rather than headless input, run
+`python3 test/test_macos_menu.py` on a logged-in Mac with PyObjC Quartz
+and permission to post keyboard events.
+
+The **⇧⌘P** command palette keeps the query in place and scrolls the results
+instead of squeezing all matches into the panel. For example, scroll down
+to **Save Session**, or type its name and press Return as before. No
+configuration or session-file migration is needed.
+
 ## OSC 7577: opt-in cold program resume
 
 No migration is required for existing installations, session JSON, or v1
