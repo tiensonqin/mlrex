@@ -10,6 +10,7 @@
 #include <caml/alloc.h>
 #include <caml/memory.h>
 #include <caml/fail.h>
+#include <caml/custom.h>
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -193,4 +194,79 @@ CAMLprim value mlsel_screen_text(value term, value sx, value sy, value ex, value
   if (ghostty_terminal_grid_ref(t, a, &s.start) || ghostty_terminal_grid_ref(t, b, &s.end))
     return caml_copy_string("");
   return format(t, &s);
+}
+
+/* Thin access to the bundled VT search. Only absolute screen coordinates
+   leave this binding: Ghostty selection refs expire on the next VT write. */
+typedef struct { const char *ptr; size_t len; } search_string;
+typedef struct { selection *ptr; size_t cap, len; } selection_buffer;
+typedef struct { uint16_t x; uint32_t y; } coordinate;
+extern int ghostty_search_new(void *, void **, gh_term);
+extern void ghostty_search_free(void *);
+extern int ghostty_search_set(void *, int, const void *);
+extern int ghostty_search_get(void *, int, void *);
+extern int ghostty_search_run(void *);
+extern int ghostty_terminal_point_from_grid_ref(gh_term, const grid_ref *, int, coordinate *);
+#define Search_val(v) (*(void **)Data_custom_val(v))
+static void free_search(value v) { ghostty_search_free(Search_val(v)); }
+static struct custom_operations search_ops = {
+  "mlrex.search", free_search, custom_compare_default, custom_hash_default,
+  custom_serialize_default, custom_deserialize_default, custom_compare_ext_default,
+  custom_fixed_length_default
+};
+CAMLprim value mlterm_search_create(value term) {
+  CAMLparam1(term);
+  CAMLlocal1(v);
+  v = caml_alloc_custom(&search_ops, sizeof(void *), 0, 1);
+  Search_val(v) = NULL;
+  if (ghostty_search_new(NULL, &Search_val(v), mlterm_ghostty_handle(term)))
+    caml_failwith("ghostty_search_new");
+  CAMLreturn(v);
+}
+CAMLprim value mlterm_search_query(value search, value text) {
+  search_string needle = {String_val(text), caml_string_length(text)};
+  if (ghostty_search_set(Search_val(search), 0, &needle))
+    caml_failwith("ghostty_search_set");
+  return Val_unit;
+}
+CAMLprim value mlterm_search_step(value search, value older) {
+  ghostty_search_set(Search_val(search), Bool_val(older) ? 1 : 2, NULL);
+  return Val_unit;
+}
+CAMLprim value mlterm_search_snapshot(value term, value search) {
+  CAMLparam2(term, search);
+  CAMLlocal3(result, ranges, temp);
+  gh_term t = mlterm_ghostty_handle(term);
+  void *s = Search_val(search);
+  size_t total = 0, index = 0;
+  int selected;
+  if (ghostty_search_run(s)) caml_failwith("ghostty_search_run");
+  ghostty_search_get(s, 2, &total);
+  selected = !ghostty_search_get(s, 3, &index);
+  selection active = {.size = sizeof(selection)};
+  coordinate a = {0};
+  bool has_active = selected && !ghostty_search_get(s, 4, &active) &&
+    !ghostty_terminal_point_from_grid_ref(t, &active.start, 2, &a);
+  selection_buffer b = {0};
+  ghostty_search_get(s, 6, &b);
+  /* Keep scratch storage owned by the GC even on an allocation exception. */
+  temp = caml_alloc_string(b.len * sizeof(selection));
+  ranges = caml_alloc_tuple(b.len * 5);
+  b.ptr = (selection *)Bytes_val(temp); b.cap = b.len;
+  if (b.cap && ghostty_search_get(s, 6, &b)) caml_failwith("ghostty_search_get");
+  for (size_t i = 0; i < b.len; ++i) {
+    coordinate p = {0}, q = {0};
+    bool ok = !ghostty_terminal_point_from_grid_ref(t, &b.ptr[i].start, 2, &p)
+      && !ghostty_terminal_point_from_grid_ref(t, &b.ptr[i].end, 2, &q);
+    Field(ranges, i*5) = Val_int(p.x);
+    Field(ranges, i*5+1) = Val_long(p.y);
+    Field(ranges, i*5+2) = Val_int(q.x);
+    Field(ranges, i*5+3) = ok ? Val_long(q.y) : Val_int(-1);
+    Field(ranges, i*5+4) = Val_int(has_active && p.y == a.y && p.x == a.x);
+  }
+  result = caml_alloc_tuple(3);
+  Field(result, 0) = Val_long(selected ? (intnat)index : -1);
+  Field(result, 1) = Val_long(total);
+  Store_field(result, 2, ranges);
+  CAMLreturn(result);
 }

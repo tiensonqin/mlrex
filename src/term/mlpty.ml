@@ -1,6 +1,7 @@
 (* PTY: one child shell per terminal, nonblocking master fd. *)
 
-external spawn : shell:string -> cols:int -> rows:int -> int * int = "mlpty_spawn"
+external spawn_in : shell:string -> cols:int -> rows:int -> cwd:string -> int * int = "mlpty_spawn_in"
+let spawn ~shell ~cols ~rows = spawn_in ~shell ~cols ~rows ~cwd:""
 external read : int -> int -> string = "mlpty_read"
 external write_from : int -> bytes -> int -> int = "mlpty_write_from"
 external write : int -> bytes -> int = "mlpty_write"

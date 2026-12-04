@@ -1,13 +1,16 @@
-# mlrex shell integration: keep the user's own config, then add hooks
+# mlrex shell integration
 [ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"
-
-# OSC 7: report cwd so the tab title can follow the directory
 mlrex_precmd() {
-  printf '\e]7;file://%s%s\a' "${HOST%%.*}" "$PWD"
+  emulate -L zsh
+  local LC_ALL=C dir='' byte escaped
+  for byte in ${(s::)PWD}; do
+    case "$byte" in
+      [a-zA-Z0-9/._-]) dir+="$byte" ;;
+      *) printf -v escaped '%%%02X' "'$byte"; dir+="$escaped" ;;
+    esac
+  done
+  printf '\e]7;file://%s%s\a\e]133;A\a' "${HOST%%.*}" "$dir"
 }
-# OSC 133;C: command start, so the title can show the running program
-preexec() {
-  printf '\e]133;C\a'
-  mlrex_prev_cmd="$1"
-}
+mlrex_preexec() { printf '\e]133;C\a' }
 precmd_functions+=(mlrex_precmd)
+preexec_functions+=(mlrex_preexec)

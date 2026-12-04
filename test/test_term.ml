@@ -40,4 +40,16 @@ let () =
   assert (mouse 0 4 2 = "\x1b[<64;3;2M");
   write "\r\x1b]8;;https://example.org\x07link\x1b]8;;\x07";
   assert (Mlterm.hyperlink_uri t ~x:1 ~y:2 = "https://example.org");
-  print_endline "OK: absolute scrollback, CJK grid, paste, mouse reports and OSC8"
+  write "\x1b]133;C\x07\x1b]133;A\x07\x1b]777;notify;build;all ";
+  write "tests passed\x1b\\";
+  assert (Mlterm.take_effects t = ("CA","build","all tests passed"));
+  write "\x1b]9;ready\x07";
+  assert (Mlterm.take_effects t = ("","","ready"));
+  assert (Mlterm.take_effects t = ("","",""));
+  let history = Mlterm.create ~cols:80 ~rows:24 in
+  Mlterm.set_scrollback_lines history 16;
+  for _ = 1 to 3000 do Mlterm.write history (Bytes.of_string "text\r\n") done;
+  let retained,_,_ = Mlterm.scrollbar history in
+  (* Pruning is by complete pages, not individual rows. *)
+  assert (24 <= retained && retained < 1000);
+  print_endline "OK: scrollback, CJK grid, paste, mouse reports, OSC8 and shell/notification effects"

@@ -17,8 +17,8 @@
 
 /* spawn shell rows cols -> (master_fd, pid)
    The child exec's the user's shell as a login shell with TERM set. */
-CAMLprim value mlpty_spawn(value shell, value cols, value rows) {
-  CAMLparam3(shell, cols, rows);
+CAMLprim value mlpty_spawn_in(value shell, value cols, value rows, value cwd) {
+  CAMLparam4(shell, cols, rows, cwd);
   CAMLlocal1(pair);
   struct winsize ws;
   memset(&ws, 0, sizeof ws);
@@ -30,6 +30,10 @@ CAMLprim value mlpty_spawn(value shell, value cols, value rows) {
   if (pid < 0) caml_failwith("mlpty_spawn: forkpty failed");
   if (pid == 0) {
     /* child */
+    /* An OSC 7 directory may have disappeared since the session was
+       saved. In that case inherit the ordinary launch directory. */
+    if (caml_string_length(cwd) && String_val(cwd)[0] == '/')
+      (void)chdir(String_val(cwd));
     const char *sh = String_val(shell);
     if (!sh || !*sh) sh = "/bin/zsh";
     setenv("TERM", "xterm-256color", 1);

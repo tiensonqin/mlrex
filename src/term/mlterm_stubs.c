@@ -98,7 +98,35 @@ typedef struct {
   /* writePTY capture buffer */
   uint8_t *pty_buf;
   size_t pty_len, pty_cap;
+  char prompt_events[64];
+  size_t prompt_len;
+  char notify_title[256], notify_body[1024];
 } mlterm;
+
+/* Effect payloads are borrowed for the duration of vt_write. Only retain
+   bounded copies; no callback enters OCaml or launches a process. Layouts
+   and selectors are from the bundled befcdfd2c3a1 ABI, not Ghostty main. */
+typedef struct { size_t size; g_string title, body; } desktop_request;
+typedef struct { size_t size; int32_t kind, prompt_kind; } prompt_prefix;
+static void copy_effect(char *dst, size_t cap, g_string s) {
+  size_t n = s.len < cap ? s.len : cap - 1;
+  if (n && s.ptr) memcpy(dst, (const char *)s.ptr, n);
+  dst[n] = 0;
+}
+static void on_desktop(uintptr_t handle, mlterm *t, const desktop_request *n) {
+  (void)handle;
+  copy_effect(t->notify_title, sizeof t->notify_title, n->title);
+  copy_effect(t->notify_body, sizeof t->notify_body, n->body);
+}
+static void on_prompt(uintptr_t handle, mlterm *t, const prompt_prefix *p) {
+  (void)handle;
+  char event = (p->kind == 1 && p->prompt_kind == 0) ? 'A' : p->kind == 3 ? 'C' : 0;
+  if (event) {
+    /* Preserve the final prompt state even in a batch with excessive OSCs. */
+    if (t->prompt_len == sizeof t->prompt_events) --t->prompt_len;
+    t->prompt_events[t->prompt_len++] = event;
+  }
+}
 
 #define Mlterm_val(v) (*(mlterm **)Data_custom_val(v))
 
@@ -148,9 +176,26 @@ CAMLprim value mlterm_create(value cols, value rows) {
     free(t);
     caml_failwith("mlterm_create: ghostty_terminal_new failed");
   }
+  ghostty_terminal_set(t->h, 0 /* USERDATA */, (uintptr_t)t);
+  ghostty_terminal_set(t->h, 29 /* DESKTOP_NOTIFICATION */, (uintptr_t)on_desktop);
+  ghostty_terminal_set(t->h, 42 /* SEMANTIC_PROMPT */, (uintptr_t)on_prompt);
   v = caml_alloc_custom(&mlterm_ops, sizeof(mlterm *), 0, 1);
   Mlterm_val(v) = t;
   CAMLreturn(v);
+}
+
+CAMLprim value mlterm_take_effects(value vt) {
+  CAMLparam1(vt);
+  CAMLlocal4(result, prompts, title, body);
+  mlterm *t = Mlterm_val(vt);
+  prompts = caml_alloc_initialized_string(t->prompt_len, t->prompt_events);
+  title = caml_copy_string(t->notify_title);
+  body = caml_copy_string(t->notify_body);
+  t->prompt_len = 0;
+  t->notify_title[0] = t->notify_body[0] = 0;
+  result = caml_alloc_tuple(3);
+  Field(result, 0) = prompts; Field(result, 1) = title; Field(result, 2) = body;
+  CAMLreturn(result);
 }
 
 CAMLprim value mlterm_write(value vt, value bytes) {
@@ -160,6 +205,14 @@ CAMLprim value mlterm_write(value vt, value bytes) {
   if (len > 0)
     ghostty_terminal_vt_write(t->h, (uintptr_t)Bytes_val(bytes), (uintptr_t)len);
   CAMLreturn(Val_unit);
+}
+
+CAMLprim value mlterm_set_scrollback_lines(value vt, value n) {
+  size_t limit = Long_val(n);
+  /* GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES in the bundled dylib. */
+  if (Long_val(n) < 0 || ghostty_terminal_set(Mlterm_val(vt)->h, 28, (uintptr_t)&limit))
+    caml_invalid_argument("Mlterm.set_scrollback_lines");
+  return Val_unit;
 }
 
 CAMLprim value mlterm_resize(value vt, value cols, value rows, value cw, value ch) {

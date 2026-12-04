@@ -21,6 +21,7 @@ type cell = {
 }
 
 external create : cols:int -> rows:int -> t = "mlterm_create"
+external set_scrollback_lines : t -> int -> unit = "mlterm_set_scrollback_lines"
 external write : t -> bytes -> unit = "mlterm_write"
 external resize : t -> cols:int -> rows:int -> cw:int -> ch:int -> unit = "mlterm_resize"
 external size : t -> int * int = "mlterm_size"
@@ -34,6 +35,7 @@ let scroll_bottom t = scroll t ~tag:1 ~rows:0
 external title : t -> string = "mlterm_title"
 external pwd : t -> string = "mlterm_pwd"
 external take_pty_out : t -> string = "mlterm_take_pty_out"
+external take_effects : t -> string * string * string = "mlterm_take_effects"
 
 external row_raw : t -> int -> (string * int * int * int * int * int * int) array = "mlterm_row"
 

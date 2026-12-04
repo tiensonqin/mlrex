@@ -17,6 +17,12 @@ type pane_rt = {
   pid : int;
   mutable alive : bool;
   mutable title : string;
+  launch_cwd : string;
+  mutable last_output : float;
+  mutable running : bool;
+  mutable quiet_command : bool;
+  mutable last_notice : float;
+  mutable revision : int;             (* search snapshots expire on writes/reflow *)
   encoder : Mlterm.mouse_encoder;
   mutable wheel_remainder : float;
   mutable wheel_x_remainder : float;
@@ -38,10 +44,30 @@ type desktop = {
   confirm_uri : string -> bool;
   launch_uri : string -> unit;
   set_cursor : string -> unit;
+  notify : string -> string -> unit;
 }
+
+(* Only reap children we started. Neither notification delivery nor a
+   closing shell may stall the event pump waiting for an OS process. *)
+let reap_later = ref []
+let reap_children () =
+  reap_later := List.filter (fun pid ->
+    try fst (Unix.waitpid [Unix.WNOHANG] pid) = 0 with
+    | Unix.Unix_error (Unix.EINTR,_,_) -> true
+    | Unix.Unix_error (Unix.ECHILD,_,_) -> false) !reap_later
+
+let os_notify title body =
+  let script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run" in
+  try
+    let pid = Unix.create_process "/usr/bin/osascript"
+      [|"osascript"; "-e"; script; "--"; title; body|] Unix.stdin Unix.stdout Unix.stderr in
+    reap_later := pid :: !reap_later
+  with Unix.Unix_error _ -> ()
+
 let desktop = ref {
   clipboard_read = Lui_shell.clipboard_read; clipboard_write = Lui_shell.clipboard_write;
   confirm_uri = Mlwin.confirm_open_uri; set_cursor = Mlwin.set_cursor;
+  notify = os_notify;
   launch_uri = (fun uri ->
     try
       let pid = Unix.create_process "/usr/bin/open" [|"open"; "--"; uri|]
@@ -52,37 +78,67 @@ let desktop = ref {
 
 let font_size_min = 8
 let font_size_max = 32
-let font_size_default = 13
+module Files = Mlwin.Files
+let files_enabled = not (Array.mem "--headless" Sys.argv)
+  || Option.exists ((<>) "") (Sys.getenv_opt "MLREX_HOME") || Array.mem "--restore" Sys.argv
+let config = if not files_enabled then [] else Files.guarded "config.json" [] (fun () ->
+  match Files.read "config.json" with None -> [] | Some (Obj kv) -> kv | _ -> Files.invalid ())
+let setting k = List.assoc_opt k config
+let font_size_default = match setting "font_size" with
+  | Some (Int n) -> Int.max font_size_min (Int.min font_size_max n) | _ -> 13
+let font_family = match setting "font_family" with
+  | Some (Str s) when String.trim s <> "" -> s | _ -> "Menlo"
+let font_families = if font_family = "Menlo" then "Menlo" else font_family ^ ", Menlo"
+let scrollback_lines = match setting "scrollback_lines" with
+  | Some (Int n) when n >= 0 -> Some n | _ -> None
+let light = ref (setting "theme" = Some (Str "light"))
+let toggle_theme () =
+  light := not !light;
+  if files_enabled then Files.guarded "config.json" () (fun () ->
+    let fields = match Files.read "config.json" with
+      | Some (Obj kv) -> kv | None -> [] | _ -> Files.invalid () in
+    Files.write "config.json" (Obj (("theme", Str (if !light then "light" else "dark")) ::
+      List.remove_assoc "theme" fields)))
+
+let tone dark day = if !light then day else dark
 
 
 (* shell integration: write an embedded zshrc once per run; spawn_pane
    exports MLREX_ZDOTDIR so child shells pick it up *)
-let esc = String.make 1 (Char.chr 27)
 let zshrc_content =
-  String.concat ""
-    [ "# mlrex shell integration\n"
-    ; "[ -f \"$HOME/.zshrc\" ] && source \"$HOME/.zshrc\"\n"
-    ; "mlrex_precmd() { printf '"
-    ; esc
-    ; "]7;file://%s%s"
-    ; "\\a' \"${HOST%%.*}\" \"$PWD\" }\n"
-    ; "precmd_functions+=(mlrex_precmd)\n" ]
+  {|# mlrex shell integration
+[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"
+mlrex_precmd() {
+  emulate -L zsh
+  local LC_ALL=C dir='' byte escaped
+  for byte in ${(s::)PWD}; do
+    case "$byte" in
+      [a-zA-Z0-9/._-]) dir+="$byte" ;;
+      *) printf -v escaped '%%%02X' "'$byte"; dir+="$escaped" ;;
+    esac
+  done
+  printf '\e]7;file://%s%s\a\e]133;A\a' "${HOST%%.*}" "$dir"
+}
+mlrex_preexec() { printf '\e]133;C\a' }
+precmd_functions+=(mlrex_precmd)
+preexec_functions+=(mlrex_preexec)
+|}
 let ensure_shell_integration () =
-  let dir = Filename.concat (Filename.get_temp_dir_name ()) "mlrex-zdotdir" in
-  (try if not (Sys.file_exists dir) then Unix.mkdir dir 0o700 with _ -> ());
+  let dir = Filename.temp_dir ~perms:0o700 "mlrex-zdotdir-" "" in
   let rc = Filename.concat dir ".zshrc" in
-  let need = try (let ic = open_in rc in let c = really_input_string ic (in_channel_length ic) in close_in ic; c <> zshrc_content) with _ -> true in
-  if need then begin
-    let oc = open_out rc in output_string oc zshrc_content; close_out oc
-  end;
+  Out_channel.with_open_text rc (fun oc -> output_string oc zshrc_content);
+  at_exit (fun () -> try Sys.remove rc; Unix.rmdir dir with Sys_error _ | Unix.Unix_error _ -> ());
   Unix.putenv "MLREX_ZDOTDIR" dir
 let () = ensure_shell_integration ()
 
-let spawn_pane ?(font_size = font_size_default) id cols rows =
+let spawn_pane ?(font_size = font_size_default) ?(cwd="") id cols rows =
   let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
-  let fd, pid = Mlterm.Pty.spawn ~shell ~cols ~rows in
-  let rt = { term = Mlterm.create ~cols ~rows; fd; pid; alive = true; title = "";
-             encoder = Mlterm.mouse_encoder_create (); wheel_remainder = 0.; wheel_x_remainder = 0.;
+  let term = Mlterm.create ~cols ~rows and encoder = Mlterm.mouse_encoder_create () in
+  Option.iter (Mlterm.set_scrollback_lines term) scrollback_lines;
+  let fd, pid = Mlterm.Pty.spawn_in ~shell ~cols ~rows ~cwd in
+  let rt = { term; fd; pid; alive = true; title = ""; launch_cwd = cwd;
+             last_output = 0.; running = false; quiet_command = false; last_notice = neg_infinity; revision = 0;
+             encoder; wheel_remainder = 0.; wheel_x_remainder = 0.;
              queue = Queue.create (); sent = 0; sel = None; cw = 0; ch = 0; pane_font_size = font_size } in
   Hashtbl.replace registry id rt;
   rt
@@ -91,14 +147,34 @@ let kill_pane id =
   match Hashtbl.find_opt registry id with
   | None -> ()
   | Some rt ->
+    if rt.alive then reap_later := rt.pid :: !reap_later;
     rt.alive <- false;
     (try Mlterm.Pty.close rt.fd with _ -> ());
     Hashtbl.remove registry id
 
-let anim_debug = Sys.getenv_opt "MLREX_DEBUG_ANIM" <> None
+let local_cwd rt =
+  let raw = Mlterm.pwd rt.term in
+  let absolute p = p <> "" && p.[0] = '/' && not (String.contains p '\000') in
+  if absolute raw then raw else if not (String.starts_with ~prefix:"file://" raw) then rt.launch_cwd else
+  match String.index_from_opt raw 7 '/' with
+  | None -> ""
+  | Some i ->
+    let host = String.lowercase_ascii (String.sub raw 7 (i-7)) in
+    let local = String.lowercase_ascii (Unix.gethostname ()) in
+    if not (List.mem host [""; "localhost"; local; List.hd (String.split_on_char '.' local)]) then "" else
+    let path = Buffer.create 64 in
+    let rec decode j =
+      if j < String.length raw then begin
+        if raw.[j] = '%' && j + 2 < String.length raw then
+          match int_of_string_opt ("0x" ^ String.sub raw (j+1) 2) with
+          | Some n -> Buffer.add_char path (Char.chr n); decode (j+3)
+          | None -> Buffer.add_char path '%'; decode (j+1)
+        else (Buffer.add_char path raw.[j]; decode (j+1))
+      end in
+    decode i;
+    let p = Buffer.contents path in if absolute p then p else ""
 
-(* undo-close stack: most recent first *)
-let closed_stack : (int * bool list * bool * string) list ref = ref []
+let anim_debug = Sys.getenv_opt "MLREX_DEBUG_ANIM" <> None
 
 (* ---------- pure model ---------- *)
 
@@ -127,12 +203,25 @@ type tab = {
 type menu_target = Pane_menu of int | Tab_menu of int
 type context = { at_x : int; at_y : int; target : menu_target }
 
+(* Ghostty owns grapheme matching, soft-wraps and tracked scrollback ranges.
+   The app only keeps its query and immutable screen-coordinate snapshots. *)
+type search_handle
+external search_create : Mlterm.t -> search_handle = "mlterm_search_create"
+external search_query : search_handle -> string -> unit = "mlterm_search_query"
+external search_step : search_handle -> bool -> unit = "mlterm_search_step"
+external search_snapshot : Mlterm.t -> search_handle -> int * int * int array = "mlterm_search_snapshot"
+type find = { owner : int; handle : search_handle; query : string; select_all : bool;
+              mutable snapshot_key : (int * int) option;
+              mutable index : int; mutable count : int; mutable ranges : int array }
+
 type model = {
   tabs : tab list;
+  dimensions : (int * int) ref;
+  closed : (int * bool list * bool * string) list ref; (* per-window undo stack *)
   active : int;                          (* index into tabs *)
-  next_id : int;
   version : int;
   font_size : int;                       (* per-window terminal font size in px *)
+  find : find option;
   palette_open : bool;
   palette_query : string;
   palette_rename : bool;
@@ -166,7 +255,8 @@ type action =
   | Balance
   | Zoom_toggle
   | Resize_divider of string             (* "left" "right" "up" "down" *)
-  | Clear_screen
+  | Clear_screen | Toggle_theme | Find_open | Find_close | Find_step of bool | Find_query of string
+  | Save_session | Restore_session
   | Font_size of int                     (* absolute size, px *)
   | Font_size_step of int                (* relative size step, px *)
   | Focus_pane of int
@@ -202,20 +292,120 @@ let first_pane = function
     let rec go = function Leaf id -> id | Split (_, _, x, _) -> go x in
     go a
 
-let initial =
-  let root = Leaf 1 in
-  ignore (spawn_pane 1 100 30);
-  { tabs = [ { tab_id = 1; title = "shell"; custom_title = ""; root; focus = 1; zoomed_pane = 0; activity = false } ];
-    active = 0;
-    next_id = 2;
+let next_id = ref 0
+let fresh_id () = incr next_id; !next_id
+
+let model_of_tabs tabs active =
+  { tabs; active; dimensions = ref (900,600); closed = ref [];
     version = 0;
-    font_size = 13;
-    palette_open = false;
+    font_size = font_size_default;
+    find = None; palette_open = false;
     palette_query = "";
     palette_rename = false;
     menu = None;
     req_notify = 0; req_clipboard = 0; req_a11y = 0;
     items = []; badge = "" }
+
+let initial () =
+  let id = fresh_id () in
+  ignore (spawn_pane id 100 30);
+  model_of_tabs [{tab_id=id; title="shell"; custom_title=""; root=Leaf id;
+                  focus=id; zoomed_pane=0; activity=false}] 0
+
+let rec iter_panes f = function
+  | Leaf id -> f id
+  | Split (_,_,a,b) -> iter_panes f a; iter_panes f b
+
+let dispose_model m =
+  List.iter (fun t -> iter_panes kill_pane t.root) m.tabs
+
+module Session = struct
+  open Files
+  type tree = Pane of int * string | Branch of bool * float * tree * tree
+  type saved_tab = { name:string; tree:tree; focused:int; zoom:int }
+  type window = { width:int; height:int; selected:int; tabs:saved_tab list }
+
+  let rec encode_node = function
+    | Leaf id ->
+      let cwd = Option.fold ~none:"" ~some:local_cwd (Hashtbl.find_opt registry id) in
+      Obj (("pane", Int id) :: (if cwd="" then [] else ["cwd", Str cwd]))
+    | Split (_, a, Leaf id, other) when a.closing_pane = id -> encode_node other
+    | Split (_, a, other, Leaf id) when a.closing_pane = id -> encode_node other
+    | Split (horizontal, a, first, second) ->
+      Obj ["split", Str (if horizontal then "right" else "down");
+           "ratio", Num a.target; "first", encode_node first; "second", encode_node second]
+
+  let encode_window (m:model) =
+    let w,h = !(m.dimensions) in
+    let tab t = Obj ["title",Str t.custom_title; "tree",encode_node t.root;
+                     "focus",Int t.focus; "zoom",Int t.zoomed_pane] in
+    Obj ["width",Int w; "height",Int h; "active",Int m.active; "tabs",Arr (List.map tab m.tabs)]
+
+  let save models focused = models <> [] && guarded "save session" false (fun () ->
+    write "session.json" (Obj ["version", Int 1; "focused_window", Int focused;
+                               "windows", Arr (List.map encode_window models)]); true)
+
+  let load () = guarded "restore session" None (fun () ->
+    let obj = function Obj kv -> kv | _ -> invalid () in
+    let get v k = List.assoc k (obj v) in
+    let int = function Int n -> n | _ -> invalid () in
+    let str = function Str s -> s | _ -> invalid () in
+    let nonempty = function Arr (_::_ as a) -> a | _ -> invalid () in
+    let panes = ref 0 in
+    let tab value =
+      let seen = Hashtbl.create 4 in
+      let rec tree t =
+        match List.assoc_opt "pane" (obj t) with
+        | Some (Int id) when id > 0 && not (Hashtbl.mem seen id) ->
+          incr panes; if !panes > 512 then invalid (); Hashtbl.add seen id ();
+          let cwd = match List.assoc_opt "cwd" (obj t) with
+            | Some (Str p) when Filename.is_relative p = false && not (String.contains p '\000') -> p
+            | _ -> "" in
+          Pane (id,cwd)
+        | Some _ -> invalid ()
+        | None ->
+          let horiz = match str (get t "split") with "right" -> true | "down" -> false | _ -> invalid () in
+          let ratio = match get t "ratio" with Int i -> float i | Num n -> n | _ -> invalid () in
+          if not (Float.is_finite ratio) then invalid ();
+          Branch (horiz, Float.max 0.1 (Float.min 0.9 ratio), tree (get t "first"), tree (get t "second")) in
+      {name=str (get value "title"); tree=tree (get value "tree");
+       focused=int (get value "focus"); zoom=int (get value "zoom")} in
+    let window v =
+      let tabs = List.map tab (nonempty (get v "tabs")) in
+      let dim k = let n = int (get v k) in if n <= 0 || n > 16384 then invalid (); n in
+      {tabs; width=dim "width"; height=dim "height";
+       selected=max 0 (min (List.length tabs - 1) (int (get v "active")))} in
+    Option.map (fun root ->
+      if get root "version" <> Int 1 then invalid ();
+      let ws = nonempty (get root "windows") in if List.length ws > 8 then invalid ();
+      let focus = match List.assoc_opt "focused_window" (obj root) with
+        | Some (Int n) when n >= 0 && n < List.length ws -> n | _ -> 0 in
+      focus,List.map window ws) (read "session.json"))
+
+  (* Build every new shell before destroying any existing window. Failure
+     (for example PTY exhaustion) must leave the current session usable. *)
+  let materialize (focus,ws) =
+    let created = ref [] in
+    let tab t =
+      let ids = Hashtbl.create 4 in
+      let rec make = function
+        | Pane (saved,cwd) ->
+          let id = fresh_id () in
+          ignore (spawn_pane ~cwd id 80 24); created := id :: !created;
+          Hashtbl.add ids saved id; Leaf id
+        | Branch (h,r,a,b) ->
+          let a = make a in
+          Split (h,{cur=r; target=r; vel=0.; closing_pane=0; px_extent=0},a,make b) in
+      let root = make t.tree in
+      let focus = Option.value ~default:(first_pane root) (Hashtbl.find_opt ids t.focused) in
+      let zoomed_pane = Option.value ~default:0 (Hashtbl.find_opt ids t.zoom) in
+      {root; focus; zoomed_pane; tab_id=first_pane root; title="shell"; custom_title=t.name; activity=false} in
+    try Some (focus, List.map (fun w -> let m = model_of_tabs (List.map tab w.tabs) w.selected in
+      m.dimensions := w.width,w.height; m) ws)
+    with (Failure _ | Unix.Unix_error _) as e ->
+      List.iter kill_pane !created;
+      Printf.eprintf "mlrex: cannot start restored shells: %s\n%!" (Printexc.to_string e); None
+end
 
 let active_tab m = List.nth m.tabs m.active
 
@@ -288,6 +478,20 @@ let active_pane_rt m =
   let t = active_tab m in
   Hashtbl.find_opt registry t.focus
 
+let edit_find m f query =
+  if query = f.query && not f.select_all then m else begin
+    if query <> f.query then begin
+      search_query f.handle query;
+      if query <> "" then search_step f.handle false
+    end;
+    {m with find = Some {f with query; select_all=false; snapshot_key=None}; version = m.version + 1}
+  end
+
+let remove_last_utf8 s =
+  if s = "" then s else
+  let rec start i = if i > 0 && Char.code s.[i] land 0xc0 = 0x80 then start (i-1) else i in
+  String.sub s 0 (start (String.length s - 1))
+
 let rec drain_input rt =
   match Queue.peek_opt rt.queue with
   | None -> ()
@@ -319,7 +523,7 @@ let write_to_focused m bytes =
    original pane and a fresh one. *)
 let split_at_focus ?(before = false) horizontal m =
   let t = active_tab m in
-  let id = m.next_id in
+  let id = fresh_id () in
   ignore (spawn_pane ~font_size:m.font_size id 80 24);
   let anim = { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
   let replacement =
@@ -328,7 +532,7 @@ let split_at_focus ?(before = false) horizontal m =
   in
   let root = map_leaf t.focus (fun () -> replacement) t.root in
   let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id; zoomed_pane = 0 } else x) m.tabs in
-  { m with tabs; next_id = id + 1; version = m.version + 1 }
+  { m with tabs; version = m.version + 1 }
 
 let close_focused_pane m =
   let t = active_tab m in
@@ -359,19 +563,19 @@ let close_active_tab m =
   match tabs with
   | [] ->
     (* no tabs left: spawn a fresh one so the window is never empty *)
-    let id = m.next_id in
+    let id = fresh_id () in
     ignore (spawn_pane ~font_size:m.font_size id 100 30);
     { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; zoomed_pane = 0; activity = false } ];
-             active = 0; next_id = id + 1; version = m.version + 1 }
+             active = 0; version = m.version + 1 }
   | _ ->
     { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
 
 let new_tab m =
-  let id = m.next_id in
+  let id = fresh_id () in
   ignore (spawn_pane ~font_size:m.font_size id 100 30);
   let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; zoomed_pane = 0; activity = false } in
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
-           next_id = id + 1; version = m.version + 1 }
+           version = m.version + 1 }
 
 (* ---------- command palette ---------- *)
 
@@ -405,9 +609,14 @@ let commands : cmd list = [
   { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
   { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
   { cmd_name = "Previous Tab"; cmd_hint = "cmd-shift-["; cmd_tag = "prevtab" };
+  { cmd_name = "Toggle Light/Dark Theme"; cmd_hint = ""; cmd_tag = "theme" };
+  { cmd_name = "Save Session"; cmd_hint = "all windows"; cmd_tag = "save" };
+  { cmd_name = "Restore Session"; cmd_hint = "replace all windows"; cmd_tag = "restore" };
 ]
 
 let cmd_action = function
+  | "save" -> Save_session | "restore" -> Restore_session
+  | "theme" -> Toggle_theme
   | "newtab" -> New_tab
   | "closetab" -> Close_tab
   | "splitright" -> Split_right
@@ -491,6 +700,7 @@ let clear_focused_screen m =
        local clear, not shell input: sending it to the pty would depend on
        the foreground program echoing it back. *)
     Mlterm.write rt.term (Bytes.of_string "\x1b[2J\x1b[3J\x1b[H");
+    rt.revision <- rt.revision + 1;
     Mlterm.scroll_bottom rt.term;
     rt.sel <- None;
     { m with version = m.version + 1 }
@@ -546,8 +756,10 @@ let resize_focused_divider dir m =
          { m with version = m.version + 1 }
        end)
 
+let session_requests = Queue.create ()
 let rec update_inner model action =
   match action with
+  | Save_session | Restore_session -> Queue.add action session_requests; model
   | Context menu -> { model with menu; version = model.version + 1 }
   | Choose action ->
     let m = { model with menu = None; version = model.version + 1 } in
@@ -562,6 +774,38 @@ let rec update_inner model action =
      | Some _ -> m)
   | Key ("escape", _) when model.menu <> None -> update_inner model (Context None)
   | (Key _ | Typed _) when model.menu <> None -> model
+  | Find_open when Option.is_some model.find ->
+    {model with find=Option.map (fun f -> {f with select_all=true}) model.find; version=model.version+1}
+  | Find_open ->
+    (match active_pane_rt model with
+     | Some rt ->
+       {model with palette_open = false; palette_rename = false; version = model.version + 1;
+         find = Some {owner = (active_tab model).focus; handle = search_create rt.term;
+                      query = ""; select_all=false; snapshot_key=None; index = -1; count = 0; ranges = [||]}}
+     | None -> model)
+  | Find_close -> {model with find = None; version = model.version + 1}
+  | Find_query q -> (match model.find with Some f -> edit_find model f q | None -> model)
+  | Find_step older ->
+    Option.iter (fun f -> search_step f.handle older; f.snapshot_key <- None) model.find;
+    {model with version = model.version + 1}
+  | Key ("f", {meta=true; _}) -> update_inner model Find_open
+  | (Typed _ | Key _ | Paste | Copy | Select_all) when Option.is_some model.find ->
+    let f = Option.get model.find in
+    let prefix = if f.select_all then "" else f.query in
+    (match action with
+     | Typed s -> edit_find model f (prefix ^ s)
+     | Key ("backspace", _) -> edit_find model f (remove_last_utf8 prefix)
+     | Key ("a", {meta=true; _}) | Select_all -> update_inner model Find_open
+     | Key ("c", {meta=true; _}) | Copy ->
+       if f.select_all && f.query <> "" then ignore (!desktop.clipboard_write f.query); model
+     | Key ("escape", _) -> update_inner model Find_close
+     | Key ("return", mods) | Key ("g", ({meta=true; _} as mods)) ->
+       update_inner model (Find_step mods.shift)
+     | Key ("v", {meta=true; _}) | Paste ->
+       (match !desktop.clipboard_read () with Some s -> edit_find model f (prefix ^ s) | None -> model)
+     | Key ("f", _) -> model
+     | Key (_, {meta=true; _}) -> update_inner {model with find=None} action
+     | _ -> model)
   | Pumped n ->
     if n > 0 then { model with version = model.version + 1 } else model
   | Typed s ->
@@ -629,7 +873,7 @@ let rec update_inner model action =
       | "escape" -> { model with palette_open = false; palette_query = ""; palette_rename = false; version = model.version + 1 }
       | "backspace" ->
         let q = model.palette_query in
-        let q = if String.length q > 0 then String.sub q 0 (String.length q - 1) else q in
+        let q = remove_last_utf8 q in
         { model with palette_query = q; version = model.version + 1 }
       | "return" ->
         if model.palette_rename then begin
@@ -741,8 +985,8 @@ let rec update_inner model action =
     (match path_of id t.root, find_parent id t.root, Hashtbl.find_opt registry id with
      | Some path, Some (_, _), Some rt ->
        let horizontal = match find_parent_orientation id t.root with Some h -> h | None -> true in
-       let cwd = Mlterm.pwd rt.term in
-       closed_stack := (t.tab_id, path, horizontal, cwd) :: !closed_stack
+       let cwd = local_cwd rt in
+       model.closed := (t.tab_id, path, horizontal, cwd) :: !(model.closed)
      | _ -> ());
     kill_pane id;
     (match remove_leaf id t.root with
@@ -770,27 +1014,22 @@ let rec update_inner model action =
     let m = { model with palette_open = false; palette_query = ""; version = model.version + 1 } in
     update_inner m (cmd_action tag)
   | Undo_close ->
-    (match !closed_stack with
+    (match !(model.closed) with
      | [] -> model
      | (tab_id, path, horizontal, cwd) :: rest ->
-       closed_stack := rest;
+       model.closed := rest;
        (* restore into the remembered tab when it still exists, else the active one *)
        let idx =
          match List.find_index (fun (x : tab) -> x.tab_id = tab_id) model.tabs with
          | Some i -> i
          | None -> model.active
        in
-       let id = model.next_id in
-       ignore (spawn_pane ~font_size:model.font_size id 80 24);
-       (* best-effort cwd restore: the shell starts in ~; cd over *)
-       (match Hashtbl.find_opt registry id with
-        | Some rt when cwd <> "" && String.for_all (fun c -> c >= ' ' && c <> '\x7f') cwd ->
-          send_bytes rt (Bytes.of_string (Printf.sprintf "cd -- %s\n" (Filename.quote cwd)))
-        | _ -> ());
+       let id = fresh_id () in
+       ignore (spawn_pane ~font_size:model.font_size ~cwd id 80 24);
        let tx = List.nth model.tabs idx in
        let root = insert_at path horizontal (Leaf id) tx.root in
        let tabs = List.mapi (fun i x -> if i = idx then { x with root; focus = id; zoomed_pane = 0 } else x) model.tabs in
-       { model with tabs; active = idx; next_id = id + 1; version = model.version + 1 })
+       { model with tabs; active = idx; version = model.version + 1 })
   | Balance ->
     let rec reset = function
       | Leaf _ -> ()
@@ -801,6 +1040,7 @@ let rec update_inner model action =
   | Zoom_toggle -> toggle_zoom model
   | Resize_divider dir -> resize_focused_divider dir model
   | Clear_screen -> clear_focused_screen model
+  | Toggle_theme -> toggle_theme (); {model with version = model.version + 1}
   | Font_size size -> set_font_size size model
   | Font_size_step step -> set_font_size (model.font_size + step) model
   | Focus_dir dir ->
@@ -855,11 +1095,19 @@ let latest_model : model option ref = ref None
    pointer/cell conversion, but pass a sensibly rounded integer advance to
    the terminal model; at the 13px default this preserves the original
    7.83px / 8px / 16px metrics. *)
-let metrics_for_font size =
-  let cell_w = 0.6023 *. float_of_int size in
-  let cell_h_px = size + 3 in
-  let cell_w_px = max 1 (int_of_float (Float.round cell_w)) in
-  (cell_w, cell_h_px, cell_w_px)
+let font_metrics_cache = Hashtbl.create 4
+let metrics_for_font size = match Hashtbl.find_opt font_metrics_cache size with
+  | Some metrics -> metrics
+  | None ->
+    let cell_w = if font_family = "Menlo" then 0.6023 *. float_of_int size else
+      let families = String.split_on_char ',' font_families |> List.map String.trim
+                     |> List.filter ((<>) "") in
+      let f = Lui_text.create ~families ~size:(float size) () in
+      max 1. (fst (Lui_text.measure f "MMMMMMMMMM") /. 10.) in
+    let cell_h_px = size + 3 in
+    let cell_w_px = max 1 (int_of_float (Float.round cell_w)) in
+    let metrics = cell_w, cell_h_px, cell_w_px in
+    Hashtbl.add font_metrics_cache size metrics; metrics
 
 let strip_height = 34
 let card_margin = 6
@@ -921,15 +1169,21 @@ let compute_rects ?(zoomed_pane = 0) node =
   else
     go 0 strip_height total_w total_h node
 
+let activate m =
+  window_px := !(m.dimensions);
+  let t = active_tab m in
+  compute_rects ~zoomed_pane:t.zoomed_pane t.root;
+  latest_model := Some m
+
 let divider_at x y =
   let xi, yi = int_of_float x, int_of_float y in
   List.find_opt (fun d ->
     xi >= d.div_x && xi < d.div_x + d.div_w && yi >= d.div_y && yi < d.div_y + d.div_h) !divider_lanes
 
 let sync_sizes () =
-  Hashtbl.iter (fun id rt ->
-    match Hashtbl.find_opt pane_rects id with
-    | Some (_, _, w, h) when w > 0 && h > 0 ->
+  Hashtbl.iter (fun id (_,_,w,h) ->
+    match Hashtbl.find_opt registry id with
+    | Some rt when w > 0 && h > 0 ->
       let cell_w, cell_h_px, cell_w_px = metrics_for_font rt.pane_font_size in
       let cols, rows = Mlterm.size rt.term in
       let want_cols = max 1 (int_of_float (float (w - 2 * inset) /. cell_w))
@@ -941,33 +1195,28 @@ let sync_sizes () =
           if !sel_active_pane = id then sel_active_pane := -1
         end;
         Mlterm.resize rt.term ~cols:want_cols ~rows:want_rows ~cw:cell_w_px ~ch:cell_h_px;
+        rt.revision <- rt.revision + 1;
         rt.cw <- cell_w_px;
         rt.ch <- cell_h_px;
         if want_cols <> cols || want_rows <> rows then
           Mlterm.Pty.resize rt.fd ~cols:want_cols ~rows:want_rows
       end
-    | _ -> ()) registry
+    | _ -> ()) pane_rects
 
 (* ---------- per-frame pump ---------- *)
 
-let pending_collapse : int option ref = ref None
+let pending_collapse = Queue.create ()
+let take_pending_collapse () = Queue.take_opt pending_collapse
 
-let take_pending_collapse () =
-  let v = !pending_collapse in
-  pending_collapse := None;
-  v
-
-let any_animating () =
-  match !latest_model with
-  | None -> false
-  | Some m ->
+let any_animating models =
+  List.exists (fun m ->
     List.exists (fun (t : tab) ->
       let rec go = function
         | Leaf _ -> false
         | Split (_, anim, a, b) ->
           anim.cur <> anim.target || anim.vel <> 0.0 || go a || go b
       in
-      go t.root) m.tabs
+      go t.root) m.tabs) models
 
 (* critically-damped-ish spring: response ~0.28s, damping 0.8 — the
    mlrex motion signature. Stepped at the frame rate the driver already
@@ -983,7 +1232,7 @@ let spring_tick dt anim =
       anim.vel <- 0.0;
       if anim.closing_pane <> 0 then begin
         if anim_debug then Printf.eprintf "settle: collapse pane %d\n%!" anim.closing_pane;
-        pending_collapse := Some anim.closing_pane;
+        Queue.add anim.closing_pane pending_collapse;
         anim.closing_pane <- 0
       end
     end;
@@ -1009,8 +1258,55 @@ let rec pane_exists id = function
   | Leaf x -> x = id
   | Split (_, _, a, b) -> pane_exists id a || pane_exists id b
 
-let pump_global ?frame_dt () =
-  let now = Unix.gettimeofday () in
+let pane_title (rt : pane_rt) =
+  if rt.title <> "" then rt.title else
+  match local_cwd rt with "" -> "shell" | cwd -> Filename.basename cwd
+
+let tab_label t =
+  if t.custom_title <> "" then t.custom_title else
+  match Hashtbl.find_opt registry t.focus with Some rt -> pane_title rt | None -> t.title
+
+let notice_text limit s =
+  let b = Buffer.create 64 in
+  let rec loop i n =
+    if i < String.length s && n > 0 then begin
+      let d = String.get_utf_8_uchar s i in
+      let u = Uchar.utf_decode_uchar d in
+      let c = Uchar.to_int u in
+      if c >= 0x20 && not (0x7f <= c && c <= 0x9f || 0x202a <= c && c <= 0x202e
+        || 0x2066 <= c && c <= 0x2069) then Buffer.add_utf_8_uchar b u else Buffer.add_char b ' ';
+      loop (i + Uchar.utf_decode_length d) (n-1)
+    end in loop 0 limit; String.trim (Buffer.contents b)
+
+let output_snippet rt =
+  let total,_,rows = Mlterm.scrollbar rt.term and _,cy = Mlterm.cursor rt.term in
+  let cols,_ = Mlterm.size rt.term in
+  let rec previous y n =
+    if y < 0 || n=0 then "Command completed" else
+    let row = String.trim (Mlterm.screen_text rt.term 0 y (cols-1) y) in
+    if row <> "" then row else previous (y-1) (n-1) in
+  previous (total-rows+cy-1) 4
+
+let on_output ~now ~background rt tab =
+  let events, title, body = Mlterm.take_effects rt.term in
+  if rt.running && now -. rt.last_output >= 8. then rt.quiet_command <- true;
+  rt.last_output <- now;
+  let notify message =
+    if background && now -. rt.last_notice >= 30. then begin
+      rt.last_notice <- now;
+      !desktop.notify ("mlrex — " ^ notice_text 80 (tab_label tab)) (notice_text 180 (message ()))
+    end in
+  if title <> "" || body <> "" then notify (fun () ->
+    if title = "" then body else if body = "" then title else title ^ ": " ^ body);
+  String.iter (function
+    | 'C' -> rt.running <- true; rt.quiet_command <- false
+    | 'A' ->
+      if rt.quiet_command then notify (fun () -> output_snippet rt);
+      rt.running <- false; rt.quiet_command <- false
+    | _ -> ()) events
+
+let pump_global ?frame_dt ~now ~models ~focused () =
+  reap_children ();
   let slowmo = match Sys.getenv_opt "MLREX_SLOWMO" with
     | Some v -> (try Float.of_string v with _ -> 1.0)
     | None -> 1.0 in
@@ -1018,38 +1314,33 @@ let pump_global ?frame_dt () =
     else Float.min 0.05 (now -. !last_frame_time)) /. slowmo in
   last_frame_time := now;
   let animating =
-    match !latest_model with
-    | Some m ->
-      List.fold_left (fun acc (t : tab) -> tick_node_animations dt t.root || acc) false m.tabs
-    | None -> false
+    List.fold_left (fun acc m ->
+      List.fold_left (fun acc (t : tab) -> tick_node_animations dt t.root || acc) acc m.tabs) false models
   in
-  (match !latest_model with
-   | Some m ->
-     let t = active_tab m in
-     compute_rects ~zoomed_pane:t.zoomed_pane t.root;
-     sync_sizes ()
-   | None -> ());
+  Option.iter activate focused;
   let total = ref 0 in
-  Hashtbl.iter (fun _id rt ->
+  let pump m current ti tb id =
+    let rt = Hashtbl.find registry id in
     if rt.alive then begin
       drain_input rt;
       let data = Mlterm.Pty.read rt.fd 65536 in
       if String.length data > 0 then begin
         Mlterm.write rt.term (Bytes.of_string data);
+        rt.revision <- rt.revision + 1;
         rt.title <- Mlterm.title rt.term;
         total := !total + String.length data;
         (* activity flag: output in a pane of an unfocused tab *)
-        (match !latest_model with
-         | Some m ->
-           List.iteri (fun ti (tb : tab) ->
-             if ti <> m.active && pane_exists _id tb.root then tb.activity <- true) m.tabs
-         | None -> ())
+        if ti <> m.active then tb.activity <- true;
+        on_output ~now ~background:(not current || ti <> m.active || tb.focus <> id) rt tb
       end else if Mlterm.Pty.child_status rt.pid <> 0 then begin
         rt.alive <- false;
         Queue.clear rt.queue;
         incr total
       end
-    end) registry;
+    end in
+  List.iter (fun m ->
+    let current = Option.exists (fun fm -> fm.dimensions == m.dimensions) focused in
+    List.iteri (fun i tb -> iter_panes (pump m current i tb) tb.root) m.tabs) models;
   if animating && !total = 0 then 1 else !total
 
 
@@ -1076,17 +1367,21 @@ let color_of tag v fallback =
   else if tag = 1 then (Lazy.force palette).(v land 0xff)
   else fallback
 
-let default_fg = "#d8dae8"
-let default_bg = "#1a1b26"
-let desktop_bg = "#0d0e17"       (* deep space behind the cards *)
-let card_border = "#2e3048"
-let strip_bg = "#12131f"
+let default_fg () = tone "#d8dae8" "#242631"
+let default_bg () = tone "#1a1b26" "#fffefa"
+let card_border () = tone "#2e3048" "#c7cad6"
+let chrome_fg () = tone "#e8eaf2" "#272938"
+let muted () = tone "#9a9db8" "#515970"
+let subtle () = tone "#6a6d84" "#636877"
+let panel () = tone "#1e2033" "#f6f7fb"
+let accent_bg () = tone "#2e3252" "#d7ddef"
+let focus_border () = tone "#3d4266" "#8c97bb"
 
 let blink_on = ref true
 
-let sel_bg = "#3d5288"  (* muted blue, close to macOS selection tone *)
-
-let runs_of_row ?(cursor_x = -1) ?(sel = None) cells =
+let runs_of_row ?highlights ?(cursor_x = -1) ?(sel = None) cells =
+  let default_fg = default_fg () and default_bg = default_bg ()
+  and sel_bg = tone "#3d5288" "#bccff6" in
   let runs = ref [] in
   let cur_text = Buffer.create 64 in
   let cur_key = ref ("", "", 0) and start = ref 0 and stop = ref 0 in
@@ -1110,7 +1405,11 @@ let runs_of_row ?(cursor_x = -1) ?(sel = None) cells =
     let bg = if in_sel then sel_bg else bg in
     let fg, bg =
       if cursor_x >= x && cursor_x < x + span && !blink_on && not in_sel then bg, fg else fg, bg in
-    let key = fg, bg, c.attrs in
+    let key = match highlights with
+      | Some marks when x < Array.length marks && marks.(x) <> 0 ->
+        (* Do not invert or dim the find highlight a second time. *)
+        "#211c12", (if marks.(x) = 2 then "#ffb35c" else "#edda88"), c.attrs land (lnot (8 lor 32))
+      | _ -> fg, bg, c.attrs in
     if key <> !cur_key || span = 2 then flush ();
     if Buffer.length cur_text = 0 then start := x;
     cur_key := key;
@@ -1122,8 +1421,8 @@ let runs_of_row ?(cursor_x = -1) ?(sel = None) cells =
   flush ();
   List.rev !runs
 
-let row_view ?(sel = None) ~font_size cells cell_h cursor_x =
-  let runs = runs_of_row ~cursor_x ~sel cells in
+let row_view ?highlights ?(sel = None) ~font_size cells cell_h cursor_x =
+  let runs = runs_of_row ?highlights ~cursor_x ~sel cells in
   let cw, _, _ = metrics_for_font font_size in
   let boundary = cell_boundary cw in
   row ~height:cell_h ~shrink:0.
@@ -1142,7 +1441,7 @@ let row_view ?(sel = None) ~font_size cells cell_h cursor_x =
          ~font_weight:(if bold then 700 else 400)
          ~font_style:(if italic then `italic else `normal)
          ?text_decoration:(let d = String.trim deco in if d = "" then None else Some d)
-         ~font_family:"Menlo" ~font_size:(string_of_int font_size) ~white_space:`nowrap [])
+         ~font_family:font_families ~font_size:(string_of_int font_size) ~white_space:`nowrap [])
        runs)
 
 (* pixel position inside the pane's text grid -> viewport cell *)
@@ -1261,16 +1560,6 @@ let plus_width = 30
 let page_button_width = 20
 let hover_tab = ref (-1)
 
-let pane_title (rt : pane_rt) =
-  if rt.title <> "" then rt.title else
-  match Mlterm.pwd rt.term with
-  | "" -> "shell"
-  | cwd -> Filename.basename cwd
-
-let tab_label t =
-  if t.custom_title <> "" then t.custom_title else
-  match Hashtbl.find_opt registry t.focus with Some rt -> pane_title rt | None -> t.title
-
 type pill = { index : int; left : int; width : int; label : string; activity : bool }
 type strip = { pills : pill list; after : int; page : (int * int) option }
 let tab_font = lazy (Lui_text.system ~size:12. ())
@@ -1352,9 +1641,29 @@ let wheel_steps remainder delta =
   let steps = int_of_float acc in
   steps, acc -. float steps
 
+type find_box = { left:int; top:int; width:int; height:int; button:int; counter:int }
+let find_box f =
+  Option.map (fun (x,y,w,h) ->
+    let width = min 346 (max 0 (w - 2 * inset)) in
+    {left = x + w - inset - width; top = y + inset + header_height; width;
+     height = min 28 (max 0 (h - 2 * inset - header_height));
+     button = min 25 (width / 6); counter = min 68 (width / 4)})
+    (Hashtbl.find_opt pane_rects f.owner)
+
+let find_hit x y =
+  Option.bind !latest_model (fun m -> Option.bind m.find (fun f ->
+    Option.bind (find_box f) (fun b ->
+      let dx = int_of_float (floor x) - b.left in
+      if dx < 0 || dx >= b.width || y < float b.top || y >= float (b.top+b.height)
+      then None else
+      Some (if dx < b.width - 3*b.button then None
+        else if dx < b.width - 2*b.button then Some (Find_step true)
+        else if dx < b.width - b.button then Some (Find_step false)
+        else Some Find_close))))
+
 let win_wheel dx dy mods =
   let x, y = !mouse_xy in
-  if Option.exists (fun m -> m.menu <> None || m.palette_open) !latest_model then [] else
+  if find_hit x y <> None || Option.exists (fun m -> m.menu <> None || m.palette_open) !latest_model then [] else
   with_pane x y (fun pid rt ->
     match cell_at_pixel pid rt x y with
     | None -> []
@@ -1375,7 +1684,7 @@ let win_wheel dx dy mods =
 
 let pill_at x y =
   if y < 4. || y >= strip_h -. 4. then None else
-  List.find_opt (fun p -> x >= float p.left && x < float (p.left + p.width)) (current_strip ()).pills
+  List.find_opt (fun (p : pill) -> x >= float p.left && x < float (p.left + p.width)) (current_strip ()).pills
 
 (* what is currently being dragged at window level *)
 type win_drag =
@@ -1442,7 +1751,7 @@ let cursor_shape = ref ""
 let set_cursor shape =
   if shape <> !cursor_shape then begin cursor_shape := shape; !desktop.set_cursor shape end
 
-let center p = float p.left +. float p.width /. 2.
+let center (p : pill) = float p.left +. float p.width /. 2.
 
 let strip_press x y =
   match pill_at x y with
@@ -1478,6 +1787,8 @@ let win_mouse_down x y ~clicks ~button ~mods =
      | Some (_, Some act) when button = 1 -> [Choose act]
      | Some _ when button = 1 -> []
      | _ -> [Context None])
+  | None when Option.is_some (find_hit x y) ->
+    if button = 1 then Option.to_list (Option.join (find_hit x y)) else []
   | None ->
   if y < strip_h then
     (match button, !latest_model with
@@ -1522,6 +1833,8 @@ let win_mouse_move x y ~mods =
     set_cursor "arrow";
     let entry = menu_hit menu x y in
     if entry = !hover_menu_row then [] else begin hover_menu_row := entry; [Tick] end
+  | None when !win_drag = Wd_none && !sel_active_pane < 0 && find_hit x y <> None ->
+    set_cursor (if Option.join (find_hit x y) = None then "ibeam" else "hand"); []
   | None ->
   (* hover tracking drives the close-button visibility *)
   let hv = match pill_at x y with Some p -> p.index | None -> -1 in
@@ -1603,7 +1916,7 @@ let auto_scroll_tick () =
   let x, y = !mouse_xy in
   !sel_active_pane >= 0 && sel_drag_window ~auto_scroll:true x y
 
-let pane_view _send ~font_size ?(zoomed = false) pane_id focused =
+let pane_view _send ~font_size ~find ?(zoomed = false) pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
   | Some rt ->
@@ -1611,6 +1924,21 @@ let pane_view _send ~font_size ?(zoomed = false) pane_id focused =
     let cols_n, nrows = Mlterm.size rt.term in
     let _cell_w, cell_h_px, _cell_w_px = metrics_for_font font_size in
     let total, top, len = Mlterm.scrollbar rt.term in
+    let marks = match find with
+      | Some f when f.owner = pane_id && Array.length f.ranges > 0 ->
+        let marks = Array.make_matrix nrows cols_n 0 in
+        for i = 0 to Array.length f.ranges / 5 - 1 do
+          let k = 5*i and r = f.ranges in
+          let sy = r.(k+1) and ey = r.(k+3) in
+          for y = max top sy to min (top+nrows-1) ey do
+            let first = if y = sy then r.(k) else 0
+            and last = if y = ey then r.(k+2) else cols_n-1 in
+            for x = max 0 first to min (cols_n-1) last do
+              marks.(y-top).(x) <- max marks.(y-top).(x) (1 + r.(k+4))
+            done
+          done
+        done; Some marks
+      | _ -> None in
     let cursor_row = cy + total - len - top in
     let rows = List.init nrows (fun y ->
       let cells = Mlterm.row rt.term y in
@@ -1622,7 +1950,8 @@ let pane_view _send ~font_size ?(zoomed = false) pane_id focused =
           if e0 > s0 then Some (s0, e0) else None
         | _ -> None
       in
-      row_view ~sel:row_sel ~font_size cells cell_h_px (if y = cursor_row && focused && rt.alive then cx else -1))
+      row_view ?highlights:(Option.map (fun m -> m.(y)) marks)
+        ~sel:row_sel ~font_size cells cell_h_px (if y = cursor_row && focused && rt.alive then cx else -1))
     in
     let w = match Hashtbl.find_opt pane_rects pane_id with Some (_, _, w, _) -> w | None -> 0 in
     let inner = max 0 (w - 2 * inset) in
@@ -1631,37 +1960,37 @@ let pane_view _send ~font_size ?(zoomed = false) pane_id focused =
       if !hover_header <> pane_id || button_w = 0 then [] else
       Array.to_list (Array.mapi (fun i (glyph, _) ->
         text ~width:button_w ~height:header_height ~value:glyph ~text_alignment:`center
-          ~background:(if i = !hover_control then "#353954" else "#00000000")
-          ~foreground:"#b5b8d0" ~font_size:"12" ~white_space:`nowrap []) header_actions)
+          ~background:(if i = !hover_control then accent_bg () else "#00000000")
+          ~foreground:(muted ()) ~font_size:"12" ~white_space:`nowrap []) header_actions)
     in
     let id part = Printf.sprintf "pane-%d-%s" pane_id part in
     let header = row ~accessibility_identifier:(id "header") ~height:header_height ~shrink:0. ~cross:`center
       ([row ~width:6 ~height:6 ~corner_radius:3 ~margin_right:6
-          ~background:(if rt.alive then "#77b89a" else "#6a6d84") [];
+          ~background:(if rt.alive then tone "#77b89a" "#388162" else subtle ()) [];
         text ~value:(pane_title rt) ~width:(max 0 (inner - 12 - List.length controls * button_w))
-          ~font_size:"11" ~foreground:"#9a9db8" ~truncate:true ~white_space:`nowrap []] @ controls)
+          ~font_size:"11" ~foreground:(muted ()) ~truncate:true ~white_space:`nowrap []] @ controls)
     in
     let body = column ~accessibility_identifier:(id "grid") ~grow:1. rows in
     let body = if rt.alive then body else
       overlay ~grow:1. [body; column ~grow:1. ~main:`center ~cross:`center
         [text ~accessibility_identifier:(id "exited") ~value:"[process exited — press any key to close]" ~font_size:"12"
-           ~text_alignment:`center ~padding:5 ~foreground:"#e8eaf2" ~background:"#2e3048" []]] in
+           ~text_alignment:`center ~padding:5 ~foreground:(chrome_fg ()) ~background:(card_border ()) []]] in
     column ~grow:1. ~margin:card_margin
-      ~background:(if focused then default_bg else "#14151f")
+      ~background:(if focused then default_bg () else tone "#14151f" "#f6f6f2")
       ~corner_radius:8
       ~shadow:"0 10 30 0 #000000cc"
-      ~border_color:(if zoomed then "#6878e8" else if focused then "#3d4266" else card_border)
+      ~border_color:(if zoomed then "#6878e8" else if focused then focus_border () else card_border ())
       ~border_width:1
       ~padding:card_padding
       [header; body]
 
 (* The split tree lays out recursively using the same divider and ratio
    rounding as the hit-test/PTY rectangles. *)
-let rec node_view send ~font_size ~w ~h focus_id = function
-  | Leaf id -> pane_view send ~font_size id (id = focus_id)
+let rec node_view send ~font_size ~find ~w ~h focus_id = function
+  | Leaf id -> pane_view send ~font_size ~find id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
     let first, second = split_sizes (if horizontal then w else h) anim.cur in
-    let child extent = node_view send ~font_size ~w:(if horizontal then extent else w)
+    let child extent = node_view send ~font_size ~find ~w:(if horizontal then extent else w)
       ~h:(if horizontal then h else extent) focus_id in
     let va = child first a and vb = child second b in
     let active = match !hover_lane with Some a -> a == anim | None -> false in
@@ -1685,20 +2014,20 @@ let strip_view m _send : t =
     let cur = p.index = m.active in
     row ~accessibility_identifier:("tab-" ^ string_of_int (p.index + 1))
         ~cross:`center ~width:p.width ~height:26 ~shrink:0.
-        ~background:(if cur then "#2e3252" else "#00000000")
+        ~background:(if cur then accent_bg () else "#00000000")
         ~corner_radius:7 ~margin_right:pill_gap
         [ text ~value:(if p.activity then "●" else "") ~width:(if p.activity then 10 else 0)
             ~foreground:"#5c9dff" ~font_size:"9" ~white_space:`nowrap [];
           text ~value:p.label ~width:(p.width - close_width - (if p.activity then 10 else 0))
-            ~foreground:(if cur then "#e8eaf2" else "#6a6d84")
+            ~foreground:(if cur then chrome_fg () else subtle ())
             ~font_size:"12" ~padding_horizontal:9 ~white_space:`nowrap
             ~text_alignment:`center
             ~truncate:true [];
           text ~value:(if !hover_tab = p.index then "×" else "")
-            ~foreground:(if cur then "#9a9db8" else "#464963")
+            ~foreground:(if cur then muted () else subtle ())
             ~font_size:"13" ~text_alignment:`center ~width:close_width [] ]) strip.pills
   in
-  let btn width value = text ~value ~width ~text_alignment:`center ~foreground:"#9a9db8"
+  let btn width value = text ~value ~width ~text_alignment:`center ~foreground:(muted ())
     ~font_size:"15" ~white_space:`nowrap [] in
   let paging = if strip.page = None then [] else [btn page_button_width "‹"; btn page_button_width "›"] in
   let used = strip.after + List.length paging * page_button_width + plus_width in
@@ -1713,21 +2042,21 @@ let palette_view m send : t list =
     let matches = if m.palette_rename then [] else List.filter (fun c -> fuzzy_match m.palette_query c.cmd_name) commands in
     let rows = List.mapi (fun i c ->
       row ~cross:`center ~padding_horizontal:12 ~padding_vertical:5
-        ~background:(if i = 0 then "#2e3252" else "#00000000")
+        ~background:(if i = 0 then accent_bg () else "#00000000")
         ~corner_radius:5
         ~on_pointer_down:(fun _ -> ignore (send (Palette_run c.cmd_tag)))
-        [ text ~value:c.cmd_name ~foreground:"#e8eaf2" ~font_size:"13" ~grow:1. [];
-          text ~value:c.cmd_hint ~foreground:"#6a6d84" ~font_size:"11" ~white_space:`nowrap [] ])
+        [ text ~value:c.cmd_name ~foreground:(chrome_fg ()) ~font_size:"13" ~grow:1. [];
+          text ~value:c.cmd_hint ~foreground:(subtle ()) ~font_size:"11" ~white_space:`nowrap [] ])
       matches
     in
     [ row ~grow:1. ~main:`center
         [ column ~width:420 ~margin_top:60 ~max_height:400
-            ~background:"#1e2033" ~corner_radius:10 ~border_width:1 ~border_color:"#3d4266"
+            ~background:(panel ()) ~corner_radius:10 ~border_width:1 ~border_color:(focus_border ())
             ~padding:6
             ([ row ~padding_horizontal:10 ~padding_vertical:6
                  [ text ~value:(if m.palette_query <> "" then m.palette_query
                                  else if m.palette_rename then "New tab title…" else "Type a command…")
-                     ~foreground:(if m.palette_query = "" then "#6a6d84" else "#e8eaf2")
+                     ~foreground:(if m.palette_query = "" then subtle () else chrome_fg ())
                      ~font_size:"13" ~white_space:`nowrap [] ] ]
              @ rows) ] ]
 
@@ -1737,45 +2066,81 @@ let context_view menu =
   let hit = menu_hit menu mx my in
   row ~cross:`start [
     column ~accessibility_identifier:"context-menu" ~width:menu_width ~height ~margin_left:x ~margin_top:y
-      ~padding:(menu_inset - 1) ~background:"#1e2033" ~border_width:1
-      ~border_color:"#3d4266" ~corner_radius:7 ~shadow:"0 5 14 0 #00000099"
+      ~padding:(menu_inset - 1) ~background:(panel ()) ~border_width:1
+      ~border_color:(focus_border ()) ~corner_radius:7 ~shadow:"0 5 14 0 #00000099"
       (List.map (fun ((label, action) as entry) ->
         if label = "" then column ~height:(menu_row_height entry) ~main:`center
-          [row ~height:1 ~background:card_border []]
+          [row ~height:1 ~background:(card_border ()) []]
         else row ~height:(menu_row_height entry) ~cross:`center ~padding_horizontal:7
-          ~background:(if hit = Some entry && action <> None then "#343957" else "#00000000")
+          ~background:(if hit = Some entry && action <> None then accent_bg () else "#00000000")
           ~corner_radius:4 [text ~value:label ~font_size:"12"
-            ~foreground:(if action = None then "#66697e" else "#e8eaf2") []]) entries)]
+            ~foreground:(if action = None then subtle () else chrome_fg ()) []]) entries)]
+
+let find_view send f b =
+  let lbl name width value = text ~value ~accessibility_identifier:name ~width ~height:b.height
+    ~text_alignment:`center ~foreground:(chrome_fg ()) ~font_size:"12" ~white_space:`nowrap [] in
+  let control id label text action = button ~accessibility_identifier:id ~label ~text
+    ~width:b.button ~height:b.height ~padding:0 ~foreground:(chrome_fg ()) ~background:(panel ())
+    ~on_press:(fun () -> ignore (send action)) [] in
+  row ~cross:`start [row ~accessibility_identifier:"find-bar" ~margin_left:b.left ~margin_top:b.top
+    ~width:b.width ~height:b.height ~cross:`center ~background:(panel ()) ~corner_radius:5
+    [text_field ~accessibility_identifier:"find-input" ~label:"Find in terminal" ~placeholder:"Find…"
+       ~text:f.query ~on_input:(fun q -> ignore (send (Find_query q))) ~foreground:(chrome_fg ())
+       ~background:(if f.select_all && f.query <> "" then focus_border () else accent_bg ())
+       ~width:(b.width - b.counter - 3*b.button) ~height:b.height [];
+     lbl "find-count" b.counter (Printf.sprintf "%d/%d"
+       (if f.index < 0 then 0 else f.count - f.index) f.count);
+     control "find-previous" "Previous match" "↑" (Find_step true);
+     control "find-next" "Next match" "↓" (Find_step false);
+     control "find-close" "Close Find" "×" Find_close]]
 
 let view _ctx model_s send : t =
-  column ~grow:1. ~background:"linear-gradient(165deg, #20243f, #0b0c16)"
+  column ~grow:1.
     [ reactive
         (fun m ->
+           activate m;
            let t = active_tab m in
            let w, h = !window_px in
            let content =
              if t.zoomed_pane <> 0 && pane_exists t.zoomed_pane t.root then
-               pane_view send ~font_size:m.font_size ~zoomed:true t.zoomed_pane true
+               pane_view send ~font_size:m.font_size ~find:m.find ~zoomed:true t.zoomed_pane true
              else
-               node_view send ~font_size:m.font_size ~w ~h:(max 0 (h - strip_height)) t.focus t.root
+               node_view send ~font_size:m.font_size ~find:m.find ~w ~h:(max 0 (h - strip_height)) t.focus t.root
            in
-           let base = column ~grow:1.
+           let base = column ~grow:1. ~background:(tone "linear-gradient(165deg, #20243f, #0b0c16)"
+             "linear-gradient(165deg, #e9ecf7, #d8dce7)")
              [ strip_view m send;
                overlay ~grow:1.
                  (content :: palette_view m send) ] in
+           let base = match m.find with
+             | Some f -> (match find_box f with None -> base
+               | Some b -> overlay ~grow:1. [base; find_view send f b])
+             | None -> base in
            match m.menu with None -> base | Some menu -> overlay ~grow:1. [base; context_view menu])
         model_s ]
 
 let update model action =
+  activate model;
   let m = update_inner model action in
   let t = active_tab m in
   compute_rects ~zoomed_pane:t.zoomed_pane t.root;
   sync_sizes ();
+  let m = match m.find with
+    | Some f when t.focus <> f.owner || m.palette_open -> {m with find=None}
+    | Some f ->
+      Option.iter (fun rt ->
+        let _,top,_ = Mlterm.scrollbar rt.term in
+        let key = Some (rt.revision,top) in
+        if f.snapshot_key <> key then begin
+          let i,n,r = search_snapshot rt.term f.handle in
+          f.index <- i; f.count <- n; f.ranges <- r; f.snapshot_key <- key
+        end) (active_pane_rt m); m
+    | None -> m in
   latest_model := Some m;
   m
 
-let create backend =
-  compute_rects (active_tab initial).root;
+let create backend initial =
+  activate initial;
   sync_sizes ();
   latest_model := Some initial;
   Lui_app.create backend initial update view

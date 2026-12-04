@@ -12,7 +12,7 @@
    window's drawable size, recomputes the backing scale and marks the
    surface dirty so the next frame re-lays out.
 
-   Flags: --width N --height N --headless N --windows N
+   Flags: --restore --width N --height N --headless N --windows N
    --drop-file PATH. *)
 
 open Lui_window
@@ -72,7 +72,6 @@ let input_of_event e =
   match (Sdl.Event.value e).kind with
   | Sdl.Event.Quit -> Some Quit_input
   | Window (Resized, w, h) ->
-    Terminal_app.window_px := (w, h);
     Some (Resize (w, h))
   | Window (Close_requested, _, _) -> Some Quit_input
   | Key_down key -> Some (Key_down (Input.key_of_sdl_scancode key.scancode,
@@ -167,6 +166,7 @@ let use_cpu = ref false
 let prefer_metal = ref false
 let frames_target : int option ref = ref None
 let iter_no = ref 0
+let headless_elapsed = ref 0.
 let blink_phase = ref 0
 let last_drag_tick = ref 0.
 let boot_t0 = ref (Unix.gettimeofday())
@@ -288,6 +288,7 @@ let close_window id =
   match Multi.unregister windows id with
   | None -> ()
   | Some s ->
+    Terminal_app.dispose_model (Lui_app.model s.driver.app);
     Lui_blit.Popups.clear s.driver.popups;
     ignore (Lui_app.dispose s.driver.app);
     (match !(s.driver.gctx_cell) with
@@ -299,6 +300,23 @@ let close_window id =
     Sdl.destroy_window s.driver.sdl;
     log "win=%d closed (%d left)" s.driver.idx (Multi.count windows);
     if Multi.count windows = 0 then quit := true
+
+let models () =
+  let ms = ref [] in
+  Multi.iter windows (fun s -> ms := Lui_app.model s.driver.app :: !ms);
+  List.rev !ms
+
+let autosave = ref Terminal_app.files_enabled
+let save_windows () =
+  let focused = Multi.focused windows in
+  let i = ref 0 and focus = ref 0 in
+  Multi.iter windows (fun s -> if s.Multi.id = focused then focus := !i; incr i);
+  Terminal_app.Session.save (models ()) !focus
+let auto_save () = if !autosave then ignore (save_windows ())
+let request_close id =
+  if Multi.count windows = 1 then auto_save ();
+  close_window id;
+  if Multi.count windows > 0 then auto_save ()
 
 let inject_drops (s : surf) =
   let store = Lui_host.store s.host in
@@ -596,12 +614,13 @@ let rec demote (s : surf) reason =
    driver did, now per window, then registers it by SDL windowID.
    [idx] is the log/demo index; window [idx] 0 is primary (autofocus,
    synthetic drops). *)
-let open_window ~title ~idx =
+let open_window ~title ~idx (model : Terminal_app.model) =
+  let width,height = !(model.dimensions) in
   let gl_flag = not !headless && not !use_cpu && not !prefer_metal in
   let win =
     ref
       (sdl_ok
-         (Sdl.create_window title ~w:!cfg.width ~h:!cfg.height
+         (Sdl.create_window title ~w:width ~h:height
             (flags_for gl_flag)))
   in
   (* Metal attempt — before any GL context. On failure the plain
@@ -618,7 +637,7 @@ let open_window ~title ~idx =
         Sdl.destroy_window !win;
         win :=
           sdl_ok
-            (Sdl.create_window title ~w:!cfg.width ~h:!cfg.height
+            (Sdl.create_window title ~w:width ~h:height
                (flags_for true));
         None)
   in
@@ -646,11 +665,11 @@ let open_window ~title ~idx =
   in
   let drawable_of w =
     match Sdl.get_window_size_in_pixels w with
-    | 0, 0 -> (!cfg.width, !cfg.height)
+    | 0, 0 -> (width, height)
     | d -> d
   in
   let dw, dh = drawable_of !win in
-  let scale = Float.max 0.01 (float dw /. float !cfg.width) in
+  let scale = Float.max 0.01 (float dw /. float width) in
   let renderer, gl_live, blit =
     match metal with
     | Some m ->
@@ -753,7 +772,7 @@ let open_window ~title ~idx =
     Assembly.backend asm
       (Lui_protocol.profile Lui_protocol.MacOS Lui_protocol.GenericHost)
   in
-  let app = Terminal_app.create backend in
+  let app = Terminal_app.create backend model in
   ignore (Lui_app.start app);
   ignore (Lui_app.flush app);
   (* Terminal input: text input is active from the start — the shell
@@ -801,7 +820,7 @@ let open_window ~title ~idx =
        (fun () -> Lui_blit.Popups.finish d.popups)));
   let s =
     Multi.make_surface ~id ~host ~driver:d ~ui ~rects ~scale_cell
-      ~w:!cfg.width ~h:!cfg.height
+      ~w:width ~h:height
   in
   Multi.register windows s;
   surf_cell := Some s;
@@ -821,6 +840,34 @@ let open_window ~title ~idx =
       (Lui_app.send app
          (Terminal_app.Badge (!(renderer_cell)).Lui_host.name));
   s
+
+let show_models ?focus models =
+  let active = ref None in
+  List.iteri (fun idx model ->
+    let window = open_window ~title:"mlrex" ~idx model in
+    if focus = Some idx then active := Some window) models;
+  Option.iter (fun s ->
+    Multi.set_focused windows s.Multi.id;
+    if not !headless then Sdl.raise_window s.driver.sdl) !active
+
+let restore_models () =
+  Option.bind (Terminal_app.Session.load ()) Terminal_app.Session.materialize
+
+let service_session_requests () =
+  let open Terminal_app in
+  while not (Queue.is_empty session_requests) do
+    match Queue.take session_requests with
+    | Save_session when files_enabled -> if save_windows () then autosave := true
+    | Restore_session when files_enabled ->
+      Option.iter (fun (focus,ms) ->
+        let old = ref [] in Multi.iter windows (fun s -> old := s.Multi.id :: !old);
+        show_models ~focus ms;
+        List.iter close_window !old;
+        autosave := true;
+        cancel_drag ();
+        if not !headless then Mlwin.unify ()) (restore_models ())
+    | _ -> ()
+  done
 
 (* ---------- event routing ---------- *)
 
@@ -842,11 +889,11 @@ let handle_window_event e =
     (match change with
      | Resized ->
        Multi.apply_logical_size s ~w ~h;
-       Terminal_app.window_px := (w, h);
+       (Lui_app.model s.driver.app).dimensions := (w,h);
        ignore (Lui_app.send s.driver.app Terminal_app.Tick);
        apply_actions s (Multi.dispatch s (Input.Resize (w, h)))
      | Pixel_size_changed | Display_scale_changed | Display_changed | Moved -> refresh_scale s
-     | Close_requested -> close_window id
+     | Close_requested -> if not !quit then request_close id
      | Hidden -> Frame.set_visibility s.driver.sched Frame.Hidden
      | Minimized -> Frame.set_visibility s.driver.sched Frame.Minimized
      | Shown | Restored -> Frame.set_visibility s.driver.sched Frame.Shown
@@ -874,6 +921,7 @@ let handle_input (s : surf) input =
   Ui.tick_scrollbars s.ui ~now_ms:(surface_time_s s *. 1000.);
   let send a = ignore (Lui_app.send s.driver.app a) in
   let model = Lui_app.model s.driver.app in
+  Terminal_app.activate model;
   (* Only one consumer per event: e.g. generic editable-field Cmd-V
      must not paste unbracketed bytes in addition to the terminal paste. *)
   match input with
@@ -890,7 +938,8 @@ let handle_input (s : surf) input =
   | Input.Text_input text -> if not s.driver.suppress_text then send (Terminal_app.Typed text)
   | Input.Key_down (_, _, true) when s.driver.suppress_text -> ()
   | Input.Key_down (key, mods, _) ->
-    let exited = model.menu = None && not model.palette_open &&
+    let exited = model.menu = None && model.find = None && not model.palette_open &&
+      not (mods.meta && key_name key = "f") &&
       Option.exists (fun (rt : Terminal_app.pane_rt) -> not rt.alive) (Terminal_app.active_pane_rt model) in
     s.driver.suppress_text <- exited;
     if exited then send Terminal_app.Close_pane else
@@ -925,16 +974,26 @@ let handle_sdl_event e =
    "inspect" and "probe" explicitly opt into logging terminal content. *)
 let script_input (s : surf) action =
   let m = Lui_app.model s.driver.app in
+  Terminal_app.activate m;
   let send a = ignore (Lui_app.send s.driver.app a) in
   let input = handle_input s in
   let mods = Input.mods_none in
   match String.split_on_char ':' action with
   | ["wait"] -> if !headless then Unix.sleepf 0.05
+  | ["advance"; seconds] when !headless ->
+    Option.iter (fun n -> if n >= 0 && n <= 3600 then
+      headless_elapsed := !headless_elapsed +. float n) (int_of_string_opt seconds)
+  | ["closewindow"] -> request_close s.Multi.id
   | ["inspect"] ->
     let t = Terminal_app.active_tab m in
     log "inspect active=%d focus=%d tabs=%d menu=%b zoom=%d" m.active t.focus
       (List.length m.tabs) (m.menu <> None) t.zoomed_pane;
     log "cursor=%s" !(Terminal_app.cursor_shape);
+    log "settings font=%S size=%d theme=%s" Terminal_app.font_family m.font_size
+      (if !(Terminal_app.light) then "light" else "dark");
+    Option.iter (fun (f : Terminal_app.find) ->
+      log "find=%S match=%d/%d spans=%d" f.query
+        (if f.index < 0 then 0 else f.count - f.index) f.count (Array.length f.ranges / 5)) m.find;
     let store = Lui_host.store s.host and sc = Multi.scale s in
     Lui_store.iter_preorder store (fun id ->
       match Lui_store.string_prop store id "accessibility-identifier" with
@@ -946,14 +1005,17 @@ let script_input (s : surf) action =
       let total, top, len = Mlterm.scrollbar rt.term in
       log "screen total=%d top=%d rows=%d alive=%b" total top len rt.alive;
       log "selection=%S" (Terminal_app.sel_text rt)) (Terminal_app.active_pane_rt m)
-  | ["probe"; prefix] ->
+  | [("probe" | "style") as kind; prefix] ->
     let store = Lui_host.store s.host and sc = Multi.scale s in
     Lui_store.iter_preorder store (fun id ->
       match Lui_store.string_prop store id "text" with
       | Some txt when String.starts_with ~prefix txt ->
         let r = Rects.get s.rects id in
         log "probe %S %.1f %.1f %.1f %.1f" (String.trim txt)
-          (r.x /. sc) (r.y /. sc) (r.w /. sc) (r.h /. sc)
+          (r.x /. sc) (r.y /. sc) (r.w /. sc) (r.h /. sc);
+        if kind = "style" then
+          log "style bg=%S font=%S" (Option.value ~default:"" (Lui_store.string_prop store id "background"))
+            (Option.value ~default:"" (Lui_store.string_prop store id "font-family"))
       | _ -> ())
   | ["cmd"; key] when String.length key = 1 ->
     let c = key.[0] in
@@ -961,6 +1023,7 @@ let script_input (s : surf) action =
       else if c = '0' then 39 else 4 + Char.code c - Char.code 'a' in
     input (Input.Key_down (Input.key_of_sdl_scancode sc, {mods with meta = true}, false))
   | ["enter"] -> input (Input.Key_down (Return, mods, false))
+  | ["shift-enter"] -> input (Input.Key_down (Return, {mods with shift=true}, false))
   | ["escape"] -> input (Input.Key_down (Escape, mods, false))
   | ["rename"] -> send Terminal_app.Rename_tab
   | "type" :: text -> input (Input.Text_input (String.concat ":" text))
@@ -1003,7 +1066,7 @@ let () =
          let w, h = Sdl.get_window_size s.driver.sdl in
          let dw, dh = drawable s in
          if dw <> s.Multi.drawable_w || dh <> s.Multi.drawable_h then begin
-           Terminal_app.window_px := (w, h);
+           (Lui_app.model s.driver.app).dimensions := (w,h);
            ignore (Lui_app.send s.driver.app Terminal_app.Tick);
            Multi.apply_logical_size s ~w ~h;
            apply_actions s (Multi.dispatch s (Input.Resize (w, h)));
@@ -1051,9 +1114,10 @@ let setup_shell () =
 (* ---------- main ---------- *)
 
 let () =
-  match parse_args (List.tl (Array.to_list Sys.argv)) with
+  let args = List.tl (Array.to_list Sys.argv) in
+  match parse_args (List.filter ((<>) "--restore") args) with
   | Error msg ->
-    warn "%s\nusage: lui_window [--width N] [--height N] [--headless N] [--windows N] [--drop-file PATH]"
+    warn "%s\nusage: mlrex [--restore] [--width N] [--height N] [--headless N] [--windows N] [--drop-file PATH]"
       msg;
     exit 2
   | Ok c ->
@@ -1067,6 +1131,7 @@ let () =
       clipboard_read = (fun () -> !clipboard);
       clipboard_write = (fun text -> clipboard := Some text; true);
       set_cursor = ignore; confirm_uri = (fun _ -> false);
+      notify = (fun title body -> log "notification %S %S" title body);
       launch_uri = (fun uri -> log "link request %S" uri);
     }
   end;
@@ -1093,13 +1158,16 @@ let () =
      CPU path does not need one, and Metal attaches its own layer to
      a plain window — the opengl flag is only set when a GL context
      will actually be created. *)
-  for i = 0 to c.windows - 1 do
-    ignore
-      (open_window
-         ~title:(if i = 0 then "lui_window"
-                 else Printf.sprintf "lui_window %d" (i + 1))
-         ~idx:i)
-  done;
+  let restored = if Terminal_app.files_enabled then restore_models () else None in
+  (match restored with
+   | Some (focus,ms) -> show_models ~focus ms
+   | None ->
+     (* Keep an unreadable/newer session for recovery instead of replacing
+        it on exit. An explicit Save Session still replaces the file. *)
+     if Terminal_app.files_enabled && Sys.file_exists (Filename.concat (Mlwin.Files.dir ()) "session.json")
+     then autosave := false;
+     show_models (List.init c.windows (fun _ ->
+       let m = Terminal_app.initial () in m.dimensions := c.width,c.height; m)));
   if not !headless then setup_shell ();
   frames_target := c.headless_frames;
   let e = Sdl.Event.create () in
@@ -1118,7 +1186,13 @@ let () =
     drain_events e;
     (* Terminal pump: drain the shell's output into the ghostty model,
        then nudge the app so reactive rows re-render. *)
-    let pumped = Terminal_app.pump_global ?frame_dt:(if !headless then Some (1. /. 60.) else None) () in
+    service_session_requests ();
+    let ms = models () in
+    let focused = Option.map (fun (s:surf) -> Lui_app.model s.driver.app)
+      (if !headless then Multi.find_focused windows else Multi.find windows (Multi.focused windows)) in
+    let now = if !headless then !headless_elapsed +. float !iter_no /. 60. else t0 in
+    let pumped = Terminal_app.pump_global ~now ~models:ms ~focused
+      ?frame_dt:(if !headless then Some (1. /. 60.) else None) () in
     let pumped =
       let now = if !headless then float !iter_no /. 60. else t0 in
       if now -. !last_drag_tick < 0.25 then pumped else begin
@@ -1217,7 +1291,7 @@ let () =
        let n = List.length (String.split_on_char ',' script) in
        if (!iter_no - 10) / 20 < n then wait_ms := Float.min !wait_ms 100.
      | None -> ());
-    if Terminal_app.any_animating () then wait_ms := Float.min !wait_ms 16.;
+    if Terminal_app.any_animating ms then wait_ms := Float.min !wait_ms 16.;
     if not !headless && continue () then begin
       Lui_metal.set_sdl_waiting true;
       let received =
@@ -1253,6 +1327,7 @@ let () =
    | None -> ());
   (* Tear down every surface, then SDL. Collect the ids first since
      [close_window] mutates the registry while iterating. *)
+  auto_save ();
   let ids = ref [] in
   Multi.iter windows (fun s -> ids := s.Multi.id :: !ids);
   List.iter close_window !ids;

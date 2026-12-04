@@ -79,3 +79,118 @@ dune build
 DYLD_LIBRARY_PATH="$PWD/lib" _build/default/test/test_term.exe
 python3 test/test_wave23.py
 ```
+
+## Wave 4 / Wave 5
+
+### Find in the focused pane
+
+⌘F opens a search field over the pane's upper-right grid corner, below the
+header. Typing or pasting changes the query; the counter starts at the
+oldest match. Search covers retained history, including soft wraps. ASCII
+letters match case-insensitively; other text matches literally. All visible
+hits are highlighted, with a distinct color for the current one. Return/↓/⌘G
+select the next match, Shift-Return/↑/⇧⌘G the previous one; navigation
+wraps and scrolls as needed. Escape or × closes Find. Changing panes closes
+the field. ⌘A (or ⌘F again) selects the query for replacement; ⌘C copies
+that selection. Find does not resize the PTY or move the header. Mouse-mode
+programs receive no clicks on the search controls, and query text and
+navigation keys do not reach the shell. Outside the bar the existing pane,
+divider, tab, selection and mouse-report routing still apply.
+
+### Persistent session and launch behavior
+
+Previously every launch started fresh. A normal launch or `--restore`
+now loads `~/.mlrex/session.json` when available; otherwise `--windows`,
+`--width` and `--height` still describe the initial layout. On window close
+the snapshot represents the remaining windows; closing the **last** window
+saves that window before destroying it. Quitting saves all open windows.
+**Save Session** and **Restore Session** in the palette use the same
+process-wide file. Restore starts fresh shells and replaces current shells;
+it does **not** resume programs, restore selections, or replay commands.
+Scrollback is not saved: text alone cannot restore VT grid attributes, soft
+wraps and alternate-screen state. The session contains local paths and tab
+names; new state directories and files are private to the user. Writes use
+a same-directory temp file and rename.
+
+Example version-1 session (pane numbers are references within a saved tab,
+not runtime IDs for automation):
+
+```json
+{
+  "version": 1,
+  "focused_window": 0,
+  "windows": [{
+    "width": 900, "height": 600, "active": 0,
+    "tabs": [{
+      "title": "Build", "focus": 2, "zoom": 0,
+      "tree": {"split": "right", "ratio": 0.65,
+               "first": {"pane": 1, "cwd": "/tmp"}, "second": {"pane": 2}}
+    }]
+  }]
+}
+```
+
+Window/tab order is array order. Window dimensions are logical points;
+`active` and optional `focused_window` are zero-based. `"right"` means
+left/right children, `"down"` means top/bottom, and `ratio` belongs to the
+first child. The saved ratio is the target, not an animation frame.
+`zoom: 0` means no zoom. `title` is the user rename (empty means derive it
+from the new shell). Local `file://` OSC 7 paths are percent-decoded. Without
+a known local absolute directory the leaf can omit `cwd`; missing or
+unusable directories fall back to normal shell startup. An invalid or newer
+session does not replace live windows; at startup mlrex opens a fresh layout
+and avoids overwriting the bad file automatically. Use **Save Session** to
+replace it explicitly and resume automatic saves. Decoding is bounded to
+4 MiB per file, 8 windows and 512 panes. To keep a test isolated, put
+`MLREX_HOME` in a new temporary directory instead of changing or deleting
+the user's session.
+
+### Prompt and desktop events
+
+In zsh, mlrex now appends `preexec`/`precmd` hooks rather than replacing the
+user's `preexec`. Other shells may emit `OSC 133;C` at command start, `OSC
+133;A` at the next primary prompt, and local OSC 7 URIs for cwd tracking.
+A background pane that reaches a prompt after at least eight seconds of PTY
+output silence during its command can send a macOS notification with the
+tab label and recent output. Short/background noise without prompt markers
+doesn't suffice. OSC 9 and `OSC 777;notify;TITLE;BODY` requests can notify
+without the silence interval. Both paths skip the focused pane and share
+one 30-second cooldown **per pane**. For example, emit
+`printf '\033]777;notify;Build;Tests passed\007'` from a background job.
+Notification text is passed to `/usr/bin/osascript` as data; actual display
+depends on macOS notification permissions and Focus settings. Headless mode
+logs the title and body instead of contacting Notification Center.
+
+### Settings, bindings and automation
+
+* See [config.md](config.md) for the optional startup settings and theme
+  command. No config changes are needed to keep Menlo 13, the native
+  scrollback budget and dark theme.
+* `Mlterm.Pty.spawn ~shell ~cols ~rows` is unchanged. To start directly
+  in a local directory, use `Mlterm.Pty.spawn_in ~shell ~cols ~rows
+  ~cwd:"/tmp"`, **not** a later injected `cd` command. The directory change
+  only affects the child. Undo Close uses the same mechanism, and its stack
+  belongs to the window where a pane was closed. Backspace in Find and in
+  the command/rename palette removes a UTF-8 code point rather than one byte.
+* After `Mlterm.create`, optionally call `Mlterm.set_scrollback_lines t
+  10000`. After `Mlterm.write`, `let prompts, title, body =
+  Mlterm.take_effects t` retrieves and clears the accumulated effects. The
+  sequence contains `C` (command start) / `A` (primary prompt); the two
+  strings hold the latest desktop request, or `("", "")`. Copies are
+  bounded (64 prompt events, 255 title bytes, 1023 body bytes). Consumers
+  that don't need these events need not change.
+* For alternate window drivers: replace `Terminal_app.create backend` with
+  `Terminal_app.create backend (Terminal_app.initial ())` **per window**.
+  `pump_global ~now ~models ~focused ()` takes a monotonic time in seconds,
+  the current window models and the focused model option. On native focus
+  loss pass `None`; on close call `dispose_model` for that window only.
+  A replacement `Terminal_app.desktop` record must now supply
+  `notify : string -> string -> unit`; e.g. `notify = (fun _ _ -> ())`
+  for a silent test driver.
+* Additional `MLREX_SCRIPT` actions include `cmd:f,type:needle,enter,shift-enter,escape`,
+  `closewindow` (normal window close), and `advance:8` (headless notification
+  clock only, seconds). `inspect` now reports settings and, while Find is
+  open, query, match number/count, and native range count. `style:PREFIX`
+  augments `probe:PREFIX` with background and font. Only log non-sensitive
+  test content. Run `python3 test/test_wave45.py` after the build for an
+  isolated end-to-end check including real zsh CWD and completion hooks.
