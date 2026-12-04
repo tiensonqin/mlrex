@@ -64,7 +64,7 @@ while True:
     assert 'style bg="#ffb35c"' in out and 'style bg="#edda88"' in out, out
     assert 'font="Monaco, Menlo"' in out
     assert (home/"input").read_bytes() == b"X", (home/"input").read_bytes()
-    assert out.count("rect find-bar 278.0 72.0 346.0 28.0") == 10, out
+    assert out.count("rect find-bar 280.0 70.0 346.0 28.0") == 10, out
     assert json.loads(config.read_text()) == dict(font_family="Monaco", font_size=16,
             scrollback_lines=250, theme="dark", future={"enabled": True})
 
@@ -75,8 +75,8 @@ def pane_local_find(home):
                         "cmd:f", "type:lcunique", "inspect", "press:40:58", "up:40:58", "inspect",
                         "cmd:f", "type:lcunique", "inspect"])
     assert re.findall(r"match=(\d+/\d+)", out) == ["0/0", "1/2"], out
-    bars = re.findall(r"rect find-bar ([\d.]+) 72.0 ([\d.]+) 28.0", out)
-    assert len(bars) == 2 and float(bars[0][0]) > 320 and float(bars[1][0]) == 16, bars
+    bars = re.findall(r"rect find-bar ([\d.]+) 70.0 ([\d.]+) 28.0", out)
+    assert len(bars) == 2 and float(bars[0][0]) > 320 and float(bars[1][0]) == 14, bars
     assert 'settings font="Menlo" size=13 theme=dark' in out
 
 

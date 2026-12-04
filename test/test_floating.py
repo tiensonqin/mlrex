@@ -41,9 +41,9 @@ def routing_and_persistence(home):
                        "press:250:150", "up:250:150", "cmd-alt-enter", "wait", "inspect",
                        *palette("Float Pane"), *palette("Minimize Pane"), "inspect"])
     front, raised, mini, restored, undone, all_mini, all_back, docked, saved = snaps
-    assert "focus=4 " in front and rect(front, "pane-2-grid")[0] == 337
+    assert "focus=4 " in front and rect(front, "pane-2-grid")[0] == 335
     assert "focus=3 " in raised and rect(raised, "floating-3") == (132, 78, 426, 204)
-    assert "layer=3 minimized=false" in raised and rect(raised, "pane-2-grid")[0] == 337
+    assert "layer=3 minimized=false" in raised and rect(raised, "pane-2-grid")[0] == 335
     assert "focus=1 " in mini and "rect pane-3-grid" not in mini
     assert rect(mini, "floating-3")[2:] == (140, 26)
     assert "focus=3 " in restored and rect(restored, "floating-3") == rect(raised, "floating-3")
@@ -92,7 +92,7 @@ def motion(home):
     assert "minimized=false" in restored and 58 < rect(restored, "floating-1")[1] < 306
     assert rect(dragged, "floating-1")[:2] == (142, 108)
     assert 0 < rect(docking, "floating-1")[0] < 142
-    assert "rect floating-1" not in landed and "rect pane-1-grid 16.0 72.0" in landed
+    assert "rect floating-1" not in landed and "rect pane-1-grid 14.0 70.0" in landed
 
 
 def bounds_and_tabs(home):

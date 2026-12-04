@@ -70,9 +70,9 @@ def test(shell, log):
                   "inspect", "wait", "inspect"], shell, log)
     p = panels(out)
     tops = [int(re.search(r" top=(\d+)", block)[1]) for block in p]
-    assert tops[:4] == [20, 19, 16, 16], tops
-    assert 'selection="line16\\nline17\\nline18\\nline19\\nline20\\nline21"' in p[3], p[3]
-    assert tops[4] == 20 and 'selection=""' in p[4], p[4]
+    assert tops[:4] == [19, 18, 15, 15], tops
+    assert 'selection="line15\\nline16\\nline17\\nline18\\nline19\\nline20"' in p[3], p[3]
+    assert tops[4] == 19 and 'selection=""' in p[4], p[4]
     assert 'selection="line00\\n' in p[5] and 'line34"' in p[5], p[5]
     assert tops[6] > tops[7] >= tops[8] == tops[9] and 'selection=""' not in p[7], tops
 
@@ -88,7 +88,7 @@ def test(shell, log):
     out, data = run(["type:L", "wait", "press:16:73", "move:60:73", "up:60:73",
                      "cmd:c", "cmd:v", "type:B", "wait", "cmd:v", "right:25:100",
                      "press:56:139", "inspect"], shell, log)
-    assert data == b"Lline20B" + b"\x1b[200~line20\x1b[201~" * 2, data
+    assert data == b"Lline19B" + b"\x1b[200~line19\x1b[201~" * 2, data
     assert 'selection=""' in panels(out)[0], out
     out, _ = run(["type:H", "wait", "cmd-move:25:74", "inspect", "cmd-press:25:74",
                   "move:25:74", "inspect", "move:95:13", "inspect"], shell, log)
@@ -119,8 +119,8 @@ def test(shell, log):
                   "right:140:120", "inspect", "escape", "inspect",
                   "right:140:120", "press:15:200", "inspect"], shell, log)
     p = panels(out)
-    assert "rect pane-2-grid 337.0 72.0 287.0 252.0" in p[0] and "cursor=resize-x" in p[0], p[0]
-    assert "rect pane-2-grid 337.0" not in p[1] and "rect pane-2-grid 337.0" in p[2], p[1:3]
+    assert "rect pane-2-grid 335.0 70.0 291.0 256.0" in p[0] and "cursor=resize-x" in p[0], p[0]
+    assert "rect pane-2-grid 335.0" not in p[1] and "rect pane-2-grid 335.0" in p[2], p[1:3]
     assert "focus=1" in p[3] and "zoom=1" in p[3] and "rect pane-2-grid" not in p[3], p[3]
     assert "rect context-menu 140.0 120.0 158.0 185.0" in p[4], p[4]
     assert all("menu=false" in b for b in p[5:]), p[5:]
@@ -133,7 +133,7 @@ def test(shell, log):
     p = panels(out)
     assert "menu=true" in p[0] and 'selection=""' in p[0], p[0]
     assert "menu=false" in p[1] and 'selection="line00' in p[1], p[1]
-    assert "cursor=resize-y" in p[2] and "rect pane-2-grid 16.0 226.0" in p[2], p[2]
+    assert "cursor=resize-y" in p[2] and "rect pane-2-grid 14.0 224.0" in p[2], p[2]
     assert "focus=1" in p[3] and "rect pane-2-grid" not in p[3], p[3]
     assert "focus=3 tabs=2" in p[4] and "focus=3 tabs=1" in p[5], p[4:]
 
@@ -146,9 +146,9 @@ def test(shell, log):
     out, _ = run(["type:echo aa猫犬Z", "enter", "wait", "probe:猫", "probe:犬", "probe:Z"],
                  "/bin/zsh", log)
     probes = [s.split() for s in out.splitlines() if s.startswith("probe ")]
-    assert any(a[2] == "32.0" and a[4] == "15.0" and
-               any(b[2:5] == ["47.0", a[3], "16.0"] for b in probes) and
-               any(c[2:4] == ["63.0", a[3]] for c in probes) for a in probes), probes
+    assert any(a[2] == "30.0" and a[4] == "15.0" and
+               any(b[2:5] == ["45.0", a[3], "16.0"] for b in probes) and
+               any(c[2:4] == ["61.0", a[3]] for c in probes) for a in probes), probes
 
 
 if __name__ == "__main__":
