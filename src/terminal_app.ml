@@ -1303,7 +1303,7 @@ let metrics_for_font size = match Hashtbl.find_opt font_metrics_cache size with
     let metrics = cell_w, cell_h_px, cell_w_px in
     Hashtbl.add font_metrics_cache size metrics; metrics
 
-let card_margin = 6
+let card_margin = 4
 let card_padding = 9
 let inset = card_margin + 1 + card_padding
 let header_height = 22
@@ -2301,24 +2301,30 @@ let palette_view m send : t list =
   else
     let matches = if m.palette_rename then [] else List.filter (fun c -> fuzzy_match m.palette_query c.cmd_name) commands in
     let rows = List.mapi (fun i c ->
-      row ~cross:`center ~padding_horizontal:12 ~padding_vertical:5
+      row ~accessibility_identifier:("palette-" ^ c.cmd_tag)
+        ~height:30 ~shrink:0. ~cross:`center ~gap:8 ~padding_horizontal:12
         ~background:(if i = 0 then accent_bg () else "#00000000")
         ~corner_radius:5
         ~on_pointer_down:(fun _ -> ignore (send (Palette_run c.cmd_tag)))
-        [ text ~value:c.cmd_name ~foreground:(chrome_fg ()) ~font_size:"13" ~grow:1. [];
+        [ text ~value:c.cmd_name ~foreground:(chrome_fg ()) ~font_size:"13"
+            ~grow:1. ~min_width:0 ~white_space:`nowrap ~truncate:true [];
           text ~value:c.cmd_hint ~foreground:(subtle ()) ~font_size:"11" ~white_space:`nowrap [] ])
       matches
     in
-    [ row ~grow:1. ~main:`center
-        [ column ~width:420 ~margin_top:60 ~max_height:400
+    let w, h = !(m.dimensions) in
+    let available = max 0 (h - strip_height) in
+    let margin_top = min 60 (available / 4) in
+    [ row ~grow:1. ~main:`center ~cross:`start
+        [ column ~width:(min 420 (max 0 (w - 16))) ~margin_top
+            ~max_height:(min 400 (max 0 (available - margin_top - 8)))
             ~background:(panel ()) ~corner_radius:10 ~border_width:1 ~border_color:(focus_border ())
             ~padding:6
-            ([ row ~padding_horizontal:10 ~padding_vertical:6
+            [ row ~height:32 ~shrink:0. ~cross:`center ~padding_horizontal:10
                  [ text ~value:(if m.palette_query <> "" then m.palette_query
                                  else if m.palette_rename then "New tab title…" else "Type a command…")
                      ~foreground:(if m.palette_query = "" then subtle () else chrome_fg ())
-                     ~font_size:"13" ~white_space:`nowrap [] ] ]
-             @ rows) ] ]
+                     ~font_size:"13" ~min_width:0 ~truncate:true ~white_space:`nowrap [] ];
+              scroll ~key:m.palette_query ~accessibility_identifier:"palette-results" ~gap:2 rows ] ] ]
 
 let context_view menu =
   let x, y, height, entries = menu_layout menu in
