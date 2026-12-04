@@ -187,18 +187,28 @@ type anim = {
 }
 
 type node =
+  | Empty                                  (* root only, when all panes float *)
   | Leaf of int                          (* pane id *)
   | Split of bool * anim * node * node   (* horizontal?, ratio anim, first, second *)
+
+type floating = {
+  pane : int; x : int; y : int; width : int; height : int;
+  layer : int; minimized : bool;
+}
 
 type tab = {
   tab_id : int;
   mutable title : string;
   mutable custom_title : string;   (* user rename; takes precedence when non-empty *)
   root : node;
+  floating : floating list;
+  landing : int option;                  (* tiled leaf still presented by the moving overlay *)
   focus : int;                           (* focused pane id *)
   zoomed_pane : int;                     (* pane filling the content area, 0 = not zoomed *)
   mutable activity : bool;               (* output arrived while unfocused *)
 }
+
+type placement = Tiled of bool list * bool | Floating of floating
 
 type menu_target = Pane_menu of int | Tab_menu of int
 type context = { at_x : int; at_y : int; target : menu_target }
@@ -217,7 +227,7 @@ type find = { owner : int; handle : search_handle; query : string; select_all : 
 type model = {
   tabs : tab list;
   dimensions : (int * int) ref;
-  closed : (int * bool list * bool * string) list ref; (* per-window undo stack *)
+  closed : (int * placement * string) list ref; (* per-window undo stack *)
   active : int;                          (* index into tabs *)
   version : int;
   font_size : int;                       (* per-window terminal font size in px *)
@@ -251,6 +261,9 @@ type action =
   | Split_left | Split_up
   | Move_tab of int
   | Close_pane
+  | New_floating_pane | Float_pane | Dock_pane | Finish_dock of int
+  | Minimize_pane | Restore_pane of int | Minimize_all | Restore_all
+  | Move_float of int * int * int
   | Focus_dir of string                  (* "left" "right" "up" "down" *)
   | Balance
   | Zoom_toggle
@@ -281,16 +294,38 @@ and popup = P_toast
 
 let pane_count node =
   let rec go = function
+    | Empty -> 0
     | Leaf _ -> 1
     | Split (_, _, a, b) -> go a + go b
   in
   go node
 
-let first_pane = function
+let rec first_pane = function
+  | Empty -> 0
   | Leaf id -> id
-  | Split (_, _, a, _) ->
-    let rec go = function Leaf id -> id | Split (_, _, x, _) -> go x in
-    go a
+  | Split (_, _, a, _) -> first_pane a
+
+let find_float t id = List.find_opt (fun p -> p.pane = id) t.floating
+let top_layer floats = List.fold_left (fun n p -> max n p.layer) 0 floats
+let max_saved_layer = 1_000_000_000
+
+(* Raising normally changes just one property. Compact exceptional imported
+   layers before an increment would produce an invalid session value. *)
+let reserve_top floats =
+  let top = top_layer floats in
+  if top < max_saved_layer then floats,top+1 else
+  let ranks = Hashtbl.create (List.length floats) in
+  List.sort (fun a b -> compare (a.layer,a.pane) (b.layer,b.pane)) floats
+  |> List.iteri (fun i p -> Hashtbl.add ranks p.pane (i+1));
+  List.map (fun p -> {p with layer=Hashtbl.find ranks p.pane}) floats, Hashtbl.length ranks+1
+
+let fallback_focus t =
+  if t.zoomed_pane <> 0 then t.zoomed_pane else
+  match first_pane t.root with
+  | 0 ->
+    List.fold_left (fun best p -> if p.minimized || Option.exists (fun b -> b.layer > p.layer) best
+      then best else Some p) None t.floating |> Option.fold ~none:0 ~some:(fun p -> p.pane)
+  | id -> id
 
 let next_id = ref 0
 let fresh_id () = incr next_id; !next_id
@@ -310,25 +345,30 @@ let initial () =
   let id = fresh_id () in
   ignore (spawn_pane id 100 30);
   model_of_tabs [{tab_id=id; title="shell"; custom_title=""; root=Leaf id;
-                  focus=id; zoomed_pane=0; activity=false}] 0
+                  floating=[]; landing=None; focus=id; zoomed_pane=0; activity=false}] 0
 
 let rec iter_panes f = function
+  | Empty -> ()
   | Leaf id -> f id
   | Split (_,_,a,b) -> iter_panes f a; iter_panes f b
 
-let dispose_model m =
-  List.iter (fun t -> iter_panes kill_pane t.root) m.tabs
+let iter_tab f t = iter_panes f t.root; List.iter (fun p -> f p.pane) t.floating
+let dispose_model m = List.iter (iter_tab kill_pane) m.tabs
 
 module Session = struct
   open Files
   type tree = Pane of int * string | Branch of bool * float * tree * tree
-  type saved_tab = { name:string; tree:tree; focused:int; zoom:int }
+  type saved_tab = { name:string; tree:tree option; panels:(floating * string) list;
+                     focused:int; zoom:int }
   type window = { width:int; height:int; selected:int; tabs:saved_tab list }
 
+  let pane_fields id =
+    let cwd = Option.fold ~none:"" ~some:local_cwd (Hashtbl.find_opt registry id) in
+    ("pane", Int id) :: (if cwd="" then [] else ["cwd", Str cwd])
+
   let rec encode_node = function
-    | Leaf id ->
-      let cwd = Option.fold ~none:"" ~some:local_cwd (Hashtbl.find_opt registry id) in
-      Obj (("pane", Int id) :: (if cwd="" then [] else ["cwd", Str cwd]))
+    | Empty -> Null
+    | Leaf id -> Obj (pane_fields id)
     | Split (_, a, Leaf id, other) when a.closing_pane = id -> encode_node other
     | Split (_, a, other, Leaf id) when a.closing_pane = id -> encode_node other
     | Split (horizontal, a, first, second) ->
@@ -337,12 +377,17 @@ module Session = struct
 
   let encode_window (m:model) =
     let w,h = !(m.dimensions) in
-    let tab t = Obj ["title",Str t.custom_title; "tree",encode_node t.root;
-                     "focus",Int t.focus; "zoom",Int t.zoomed_pane] in
+    let panel p = Obj (("x",Int p.x) :: ("y",Int p.y) :: ("width",Int p.width) ::
+      ("height",Int p.height) :: ("layer",Int p.layer) :: ("minimized",Bool p.minimized) ::
+      pane_fields p.pane) in
+    let tab t = Obj (["title",Str t.custom_title; "tree",encode_node t.root;
+                     "focus",Int t.focus; "zoom",Int t.zoomed_pane] @
+                     (if t.floating=[] then [] else ["floating",Arr (List.map panel t.floating)])) in
     Obj ["width",Int w; "height",Int h; "active",Int m.active; "tabs",Arr (List.map tab m.tabs)]
 
   let save models focused = models <> [] && guarded "save session" false (fun () ->
-    write "session.json" (Obj ["version", Int 1; "focused_window", Int focused;
+    let has_floats = List.exists (fun (m:model) -> List.exists (fun t -> t.floating<>[]) m.tabs) models in
+    write "session.json" (Obj ["version", Int (if has_floats then 2 else 1); "focused_window", Int focused;
                                "windows", Arr (List.map encode_window models)]); true)
 
   let load () = guarded "restore session" None (fun () ->
@@ -354,21 +399,36 @@ module Session = struct
     let panes = ref 0 in
     let tab value =
       let seen = Hashtbl.create 4 in
+      let pane t =
+        let id = int (get t "pane") in
+        incr panes;
+        if id <= 0 || Hashtbl.mem seen id || !panes > 512 then invalid ();
+        Hashtbl.add seen id ();
+        let cwd = match List.assoc_opt "cwd" (obj t) with
+          | Some (Str p) when not (Filename.is_relative p || String.contains p '\000') -> p
+          | _ -> "" in
+        id,cwd in
       let rec tree t =
         match List.assoc_opt "pane" (obj t) with
-        | Some (Int id) when id > 0 && not (Hashtbl.mem seen id) ->
-          incr panes; if !panes > 512 then invalid (); Hashtbl.add seen id ();
-          let cwd = match List.assoc_opt "cwd" (obj t) with
-            | Some (Str p) when Filename.is_relative p = false && not (String.contains p '\000') -> p
-            | _ -> "" in
-          Pane (id,cwd)
-        | Some _ -> invalid ()
+        | Some _ -> let id,cwd = pane t in Pane (id,cwd)
         | None ->
           let horiz = match str (get t "split") with "right" -> true | "down" -> false | _ -> invalid () in
           let ratio = match get t "ratio" with Int i -> float i | Num n -> n | _ -> invalid () in
           if not (Float.is_finite ratio) then invalid ();
           Branch (horiz, Float.max 0.1 (Float.min 0.9 ratio), tree (get t "first"), tree (get t "second")) in
-      {name=str (get value "title"); tree=tree (get value "tree");
+      let panel t =
+        let pane,cwd = pane t in
+        let bounded k lo hi =
+          let n = int (get t k) in if n < lo || n > hi then invalid (); n in
+        {pane; x=bounded "x" (-16384) 16384; y=bounded "y" 0 16384;
+         width=bounded "width" 1 16384; height=bounded "height" 1 16384;
+         layer=bounded "layer" 1 max_saved_layer;
+         minimized=(match get t "minimized" with Bool b -> b | _ -> invalid ())},cwd in
+      let panels = match List.assoc_opt "floating" (obj value) with
+        | None -> [] | Some (Arr ps) -> List.map panel ps | _ -> invalid () in
+      let tree = match get value "tree" with
+        | Null when panels <> [] -> None | json -> Some (tree json) in
+      {name=str (get value "title"); tree; panels;
        focused=int (get value "focus"); zoom=int (get value "zoom")} in
     let window v =
       let tabs = List.map tab (nonempty (get v "tabs")) in
@@ -376,7 +436,7 @@ module Session = struct
       {tabs; width=dim "width"; height=dim "height";
        selected=max 0 (min (List.length tabs - 1) (int (get v "active")))} in
     Option.map (fun root ->
-      if get root "version" <> Int 1 then invalid ();
+      (match get root "version" with Int (1 | 2) -> () | _ -> invalid ());
       let ws = nonempty (get root "windows") in if List.length ws > 8 then invalid ();
       let focus = match List.assoc_opt "focused_window" (obj root) with
         | Some (Int n) when n >= 0 && n < List.length ws -> n | _ -> 0 in
@@ -388,18 +448,24 @@ module Session = struct
     let created = ref [] in
     let tab t =
       let ids = Hashtbl.create 4 in
+      let spawn saved cwd =
+        let id = fresh_id () in
+        ignore (spawn_pane ~cwd id 80 24); created := id :: !created;
+        Hashtbl.add ids saved id; id in
       let rec make = function
-        | Pane (saved,cwd) ->
-          let id = fresh_id () in
-          ignore (spawn_pane ~cwd id 80 24); created := id :: !created;
-          Hashtbl.add ids saved id; Leaf id
+        | Pane (saved,cwd) -> Leaf (spawn saved cwd)
         | Branch (h,r,a,b) ->
           let a = make a in
           Split (h,{cur=r; target=r; vel=0.; closing_pane=0; px_extent=0},a,make b) in
-      let root = make t.tree in
-      let focus = Option.value ~default:(first_pane root) (Hashtbl.find_opt ids t.focused) in
+      let root = Option.fold ~none:Empty ~some:make t.tree in
       let zoomed_pane = Option.value ~default:0 (Hashtbl.find_opt ids t.zoom) in
-      {root; focus; zoomed_pane; tab_id=first_pane root; title="shell"; custom_title=t.name; activity=false} in
+      let floating = List.map (fun (p,cwd) -> {p with pane=spawn p.pane cwd}) t.panels in
+      let tab = {root; floating; landing=None; focus=0; zoomed_pane; tab_id=fresh_id ();
+                 title="shell"; custom_title=t.name; activity=false} in
+      let focus = match Hashtbl.find_opt ids t.focused with
+        | Some id when not (Option.exists (fun p -> p.minimized) (find_float tab id)) -> id
+        | _ -> fallback_focus tab in
+      {tab with focus} in
     try Some (focus, List.map (fun w -> let m = model_of_tabs (List.map tab w.tabs) w.selected in
       m.dimensions := w.width,w.height; m) ws)
     with (Failure _ | Unix.Unix_error _) as e ->
@@ -409,20 +475,24 @@ end
 
 let active_tab m = List.nth m.tabs m.active
 
+let replace_tab m t =
+  {m with tabs=List.mapi (fun i old -> if i=m.active then t else old) m.tabs;
+          version=m.version+1}
+
 (* Replace the focused leaf in a split tree. *)
 let map_leaf target f node =
   let rec go = function
+    | Empty -> Empty
     | Leaf id when id = target -> f ()
     | Leaf id -> Leaf id
     | Split (h, r, a, b) -> Split (h, r, go a, go b)  (* anim is shared mutable state *)
   in
   go node
 
-(* Position of a leaf as a path: each step records whether the subtree
-   containing the leaf was the first (true) or second child, outermost
-   split last. *)
+(* Root-to-leaf path: first (true) or second child at each split. *)
 let rec path_of target = function
-  | Leaf _ -> Some []
+  | Empty -> None
+  | Leaf id -> if id=target then Some [] else None
   | Split (_, _, a, b) ->
     (match path_of target a with
      | Some rest -> Some (true :: rest)
@@ -436,6 +506,7 @@ let rec path_of target = function
    shape changed since the path was recorded. *)
 let rec insert_at path horizontal new_leaf node =
   match path, node with
+  | _, Empty -> new_leaf
   | [], leaf -> Split (horizontal, { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 }, leaf, new_leaf)
   | true :: rest, Split (h, anim, a, b) -> Split (h, anim, insert_at rest horizontal new_leaf a, b)
   | false :: rest, Split (h, anim, a, b) -> Split (h, anim, a, insert_at rest horizontal new_leaf b)
@@ -444,7 +515,7 @@ let rec insert_at path horizontal new_leaf node =
 (* Find the parent split of a leaf: its anim and whether the leaf is
    the first child. *)
 let rec find_parent target = function
-  | Leaf _ -> None
+  | Leaf _ | Empty -> None
   | Split (_, anim, Leaf a, _) when a = target -> Some (anim, true)
   | Split (_, anim, _, Leaf b) when b = target -> Some (anim, false)
   | Split (_, _, a, b) ->
@@ -453,7 +524,7 @@ let rec find_parent target = function
      | None -> find_parent target b)
 
 let rec find_parent_orientation target = function
-  | Leaf _ -> None
+  | Leaf _ | Empty -> None
   | Split (h, _, Leaf a, _) when a = target -> Some h
   | Split (h, _, _, Leaf b) when b = target -> Some h
   | Split (_, _, a, b) ->
@@ -464,6 +535,7 @@ let rec find_parent_orientation target = function
 (* Remove a leaf; collapses its parent split to the sibling. *)
 let remove_leaf target node =
   let rec go = function
+    | Empty -> None
     | Leaf id -> if id = target then None else Some (Leaf id)
     | Split (h, r, a, b) ->
       match go a, go b with
@@ -526,46 +598,24 @@ let split_at_focus ?(before = false) horizontal m =
   let id = fresh_id () in
   ignore (spawn_pane ~font_size:m.font_size id 80 24);
   let anim = { cur = 0.0; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
-  let replacement =
-    if before then Split (horizontal, anim, Leaf id, Leaf t.focus)
-    else Split (horizontal, anim, Leaf t.focus, Leaf id)
-  in
-  let root = map_leaf t.focus (fun () -> replacement) t.root in
+  let tiled = if find_float t t.focus <> None then first_pane t.root else t.focus in
+  let root = if tiled=0 then Leaf id else map_leaf tiled (fun () ->
+    if before then Split (horizontal, anim, Leaf id, Leaf tiled)
+    else Split (horizontal, anim, Leaf tiled, Leaf id)) t.root in
   let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id; zoomed_pane = 0 } else x) m.tabs in
   { m with tabs; version = m.version + 1 }
-
-let close_focused_pane m =
-  let t = active_tab m in
-  if pane_count t.root <= 1 then m   (* last pane: closing means closing the tab, handled by caller *)
-  else begin
-    kill_pane t.focus;
-    match remove_leaf t.focus t.root with
-    | None -> m
-    | Some root ->
-      let focus = first_pane root in
-      let tabs = List.mapi (fun i x ->
-        if i = m.active then
-          let zoomed_pane = if x.zoomed_pane = t.focus then 0 else x.zoomed_pane in
-          { x with root; focus; zoomed_pane }
-        else x) m.tabs in
-      { m with tabs; version = m.version + 1 }
-  end
 
 let close_active_tab m =
   let t = active_tab m in
   (* kill all panes of the tab *)
-  let rec kill_all = function
-    | Leaf id -> kill_pane id
-    | Split (_, _, a, b) -> kill_all a; kill_all b
-  in
-  kill_all t.root;
+  iter_tab kill_pane t;
   let tabs = List.filteri (fun i _ -> i <> m.active) m.tabs in
   match tabs with
   | [] ->
     (* no tabs left: spawn a fresh one so the window is never empty *)
     let id = fresh_id () in
     ignore (spawn_pane ~font_size:m.font_size id 100 30);
-    { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; zoomed_pane = 0; activity = false } ];
+    { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; floating=[]; landing=None; focus = id; zoomed_pane = 0; activity = false } ];
              active = 0; version = m.version + 1 }
   | _ ->
     { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
@@ -573,7 +623,7 @@ let close_active_tab m =
 let new_tab m =
   let id = fresh_id () in
   ignore (spawn_pane ~font_size:m.font_size id 100 30);
-  let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; focus = id; zoomed_pane = 0; activity = false } in
+  let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; floating=[]; landing=None; focus = id; zoomed_pane = 0; activity = false } in
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            version = m.version + 1 }
 
@@ -606,6 +656,12 @@ let commands : cmd list = [
   { cmd_name = "Move Divider Up"; cmd_hint = "ctrl-alt-up"; cmd_tag = "resizeup" };
   { cmd_name = "Move Divider Down"; cmd_hint = "ctrl-alt-down"; cmd_tag = "resizedown" };
   { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
+  { cmd_name = "Float Pane"; cmd_hint = "cmd-alt-return"; cmd_tag = "float" };
+  { cmd_name = "New Floating Pane"; cmd_hint = ""; cmd_tag = "newfloat" };
+  { cmd_name = "Dock Pane"; cmd_hint = "cmd-alt-return"; cmd_tag = "dock" };
+  { cmd_name = "Minimize Pane"; cmd_hint = "cmd-alt-m"; cmd_tag = "minimize" };
+  { cmd_name = "Minimize All Floating Panes"; cmd_hint = "ctrl-alt-cmd-return"; cmd_tag = "minimizeall" };
+  { cmd_name = "Restore All Floating Panes"; cmd_hint = ""; cmd_tag = "restoreall" };
   { cmd_name = "Undo Close"; cmd_hint = "cmd-shift-t"; cmd_tag = "undo" };
   { cmd_name = "Next Tab"; cmd_hint = "cmd-shift-]"; cmd_tag = "nexttab" };
   { cmd_name = "Previous Tab"; cmd_hint = "cmd-shift-["; cmd_tag = "prevtab" };
@@ -626,6 +682,8 @@ let cmd_action = function
   | "movetabright" -> Move_tab 1
   | "splitdown" -> Split_down
   | "closepane" -> Close_pane
+  | "float" -> Float_pane | "newfloat" -> New_floating_pane | "dock" -> Dock_pane
+  | "minimize" -> Minimize_pane | "minimizeall" -> Minimize_all | "restoreall" -> Restore_all
   | "undo" -> Undo_close
   | "nexttab" -> Next_tab
   | "prevtab" -> Prev_tab
@@ -657,23 +715,99 @@ let fuzzy_match query name =
 let pane_rects : (int, int * int * int * int) Hashtbl.t = Hashtbl.create 8  (* id -> x,y,w,h *)
 let mouse_xy = ref (0.0, 0.0)
 
+let strip_height = 34
+
+type surface_kind = Free | Capsule | Landing
+type panel_surface = {
+  id : int; kind : surface_kind; z : int;
+  frame : int * int * int * int;   (* window coordinates, like pane_rects *)
+}
+let panel_surfaces : panel_surface list ref = ref []
+let presented_find_rect = ref None
+let surface_name id = "floating-" ^ string_of_int id
+let contains (px,py,w,h) x y =
+  x >= float px && x < float (px+w) && y >= float py && y < float (py+h)
+let surface_at x y =
+  List.fold_left (fun top s -> if contains s.frame x y &&
+    not (Option.exists (fun hit -> (hit.z,hit.id) > (s.z,s.id)) top)
+    then Some s else top) None !panel_surfaces
+
+(* Coordinates are relative to the content overlay, never the tab strip.
+   Keep the title reachable even after the window becomes smaller. *)
+let panel_frame (ww, wh) p =
+  let area_h = max 1 (wh - strip_height) in
+  let w = min p.width (max 1 ww) and h = min p.height area_h in
+  (* At the left edge it is the trailing end of the header that remains
+     on screen. Leave room for its controls AND a draggable title grip. *)
+  max (min 124 w - w) (min (ww-min 60 w) p.x), max 0 (min (area_h - min h 40) p.y), w, h
+
+let add_float m ~detach =
+  let t = active_tab m in
+  if detach && (t.focus=0 || find_float t t.focus <> None) then m else
+  let id = if detach then t.focus else begin
+    let id = fresh_id () in ignore (spawn_pane ~font_size:m.font_size id 80 24); id end in
+  let w,h = !(m.dimensions) in
+  let offset = 24 * (List.length t.floating mod 6) in
+  let floating,layer = reserve_top t.floating in
+  let panel = {pane=id; x=32+offset; y=24+offset;
+               width=max 180 (min 680 (w*2/3)); height=max 120 (min 460 ((h-strip_height)*2/3));
+               layer; minimized=false} in
+  let root = if detach then Option.value ~default:Empty (remove_leaf id t.root) else t.root in
+  replace_tab m {t with root; focus=id; zoomed_pane=(if detach then 0 else t.zoomed_pane);
+                        landing=None; floating=floating @ [panel]}
+
+let dock_pane m =
+  let t = active_tab m in
+  match find_float t t.focus with
+  | None -> m
+  | Some p ->
+    let root = match t.root with Empty -> Leaf p.pane | root ->
+      Split (true, {cur=0.5; target=0.5; vel=0.; closing_pane=0; px_extent=0}, root, Leaf p.pane) in
+    replace_tab m {t with root; zoomed_pane=0; landing=Some p.pane;
+                          floating=List.filter (fun f -> f.pane<>p.pane) t.floating}
+
+let focus_tab t id =
+  match find_float t id with
+  | Some p when not p.minimized ->
+    let top = top_layer t.floating in
+    let floating = if p.layer=top && not (List.exists (fun f -> f.pane<>id && f.layer=top) t.floating)
+      then t.floating else
+      let floats,layer = reserve_top t.floating in
+      List.map (fun f -> if f.pane=id then {f with layer} else f) floats in
+    {t with focus=id; floating}
+  | None when path_of id t.root <> None -> {t with focus=id}
+  | _ -> t
+
+let set_minimized m ~all ~id minimized =
+  let t = active_tab m in
+  let floating = List.map (fun p -> if all || p.pane=id then {p with minimized} else p) t.floating in
+  if floating=t.floating then m else
+  let t = {t with floating} in
+  let t = if not (all || minimized) then focus_tab t id
+    else if t.focus=0 || Option.exists (fun p -> p.minimized) (find_float t t.focus)
+    then {t with focus=fallback_focus t} else t in
+  replace_tab m t
+
 let sel_text rt =
   match rt.sel with
   | None -> ""
   | Some (sx, sy, ex, ey) -> Mlterm.screen_text rt.term sx sy ex ey
 
 let pane_at x y =
-  let xi, yi = int_of_float x, int_of_float y in
+  match surface_at x y with
+  | Some {kind=Capsule;_} -> None
+  | Some s -> Some s.id
+  | None ->
   let found = ref None in
   Hashtbl.iter (fun id (px, py, w, h) ->
-    if xi >= px && xi < px + w && yi >= py && yi < py + h then found := Some id) pane_rects;
+    if contains (px,py,w,h) x y then found := Some id) pane_rects;
   !found
 
 let toggle_zoom m =
   let t = active_tab m in
+  if t.focus=0 || find_float t t.focus <> None then m else
   let zoomed_pane = if t.zoomed_pane = 0 then t.focus else 0 in
-  let tabs = List.mapi (fun i x -> if i = m.active then { x with zoomed_pane } else x) m.tabs in
-  { m with tabs; version = m.version + 1 }
+  replace_tab m {t with zoomed_pane; landing=None}
 
 let set_font_size size m =
   let size = max font_size_min (min font_size_max size) in
@@ -682,14 +816,8 @@ let set_font_size size m =
     (* Remember the owning window's size on each pane runtime too: the
        global pump resizes terminals pane-by-pane, while redraws use the
        per-window model value. *)
-    let rec tag_runtime = function
-      | Leaf id ->
-        (match Hashtbl.find_opt registry id with
-         | Some rt -> rt.pane_font_size <- size
-         | None -> ())
-      | Split (_, _, a, b) -> tag_runtime a; tag_runtime b
-    in
-    List.iter (fun (t : tab) -> tag_runtime t.root) m.tabs;
+    List.iter (iter_tab (fun id -> Option.iter (fun rt -> rt.pane_font_size <- size)
+      (Hashtbl.find_opt registry id))) m.tabs;
     { m with font_size = size; version = m.version + 1 }
   end
 
@@ -712,6 +840,7 @@ type divider_step = { step_anim : anim; step_horiz : bool; step_first : bool }
 
 let divider_path target node =
   let rec go acc = function
+    | Empty -> None
     | Leaf id -> if id = target then Some acc else None
     | Split (horiz, anim, a, b) ->
       (match go ({ step_anim = anim; step_horiz = horiz; step_first = true } :: acc) a with
@@ -759,6 +888,21 @@ let resize_focused_divider dir m =
 let session_requests = Queue.create ()
 let rec update_inner model action =
   match action with
+  | New_floating_pane -> add_float model ~detach:false
+  | Float_pane -> add_float model ~detach:true
+  | Dock_pane -> dock_pane model
+  | Finish_dock id ->
+    let t = active_tab model in
+    if t.landing=Some id then replace_tab model {t with landing=None} else model
+  | Move_float (id,x,y) ->
+    let t = active_tab model in
+    let floating = List.map (fun p -> if p.pane<>id || p.minimized then p else
+      let x,y,_,_ = panel_frame !(model.dimensions) {p with x;y} in {p with x;y}) t.floating in
+    replace_tab model {t with floating}
+  | Minimize_pane -> set_minimized model ~all:false ~id:(active_tab model).focus true
+  | Minimize_all -> set_minimized model ~all:true ~id:0 true
+  | Restore_pane id -> set_minimized model ~all:false ~id false
+  | Restore_all -> set_minimized model ~all:true ~id:0 false
   | Save_session | Restore_session -> Queue.add action session_requests; model
   | Context menu -> { model with menu; version = model.version + 1 }
   | Choose action ->
@@ -848,6 +992,11 @@ let rec update_inner model action =
         update_inner model (Select_tab (Char.code digit.[0] - Char.code '1'))
       | "d" -> split_at_focus (not mods.shift) model
       | "k" -> update_inner model Clear_screen
+      | "return" when mods.ctrl && mods.alt && not mods.shift -> update_inner model Minimize_all
+      | "return" when mods.alt && not mods.shift ->
+        let t = active_tab model in
+        update_inner model (if find_float t t.focus <> None then Dock_pane else Float_pane)
+      | "m" when mods.alt -> update_inner model Minimize_pane
       | "return" when mods.shift -> update_inner model Zoom_toggle
       | "=" | "+" -> update_inner model (Font_size_step 1)
       | "-" | "_" -> update_inner model (Font_size_step (-1))
@@ -923,11 +1072,7 @@ let rec update_inner model action =
     if i = model.active then close_active_tab model
     else if i >= 0 && i < List.length model.tabs then
       let t = List.nth model.tabs i in
-      let rec kill_all = function
-        | Leaf id -> kill_pane id
-        | Split (_, _, a, b) -> kill_all a; kill_all b
-      in
-      kill_all t.root;
+      iter_tab kill_pane t;
       let tabs = List.filteri (fun j _ -> j <> i) model.tabs in
       let active = if model.active > i then model.active - 1 else model.active in
       { model with tabs; active; version = model.version + 1 }
@@ -965,7 +1110,17 @@ let rec update_inner model action =
   | Split_down -> split_at_focus false model
   | Close_pane ->
     let t = active_tab model in
-    if pane_count t.root <= 1 then close_active_tab model
+    if t.focus=0 then model else
+    (match find_float t t.focus with
+    | Some p ->
+      let cwd = Option.fold ~none:"" ~some:local_cwd (Hashtbl.find_opt registry p.pane) in
+      model.closed := (t.tab_id,Floating p,cwd) :: !(model.closed);
+      let t = {t with floating=List.filter (fun f -> f.pane<>p.pane) t.floating} in
+      if t.root=Empty && t.floating=[] then close_active_tab model else begin
+        kill_pane p.pane; replace_tab model {t with focus=fallback_focus t}
+      end
+    | None ->
+    if pane_count t.root <= 1 && t.floating=[] then close_active_tab model
     else begin
       (* animate the close: the split collapses toward the surviving
          sibling; the tree removal happens when the spring settles *)
@@ -974,31 +1129,28 @@ let rec update_inner model action =
         anim.closing_pane <- t.focus;
         anim.target <- (if is_first then 0.0 else 1.0);
         model
-      | None -> close_focused_pane model
-    end
+      | None -> update_inner model (Collapse_now t.focus)
+    end)
   | Collapse_now id ->
     if anim_debug then Printf.eprintf "collapse_now %d\n%!" id;
     (match List.find_opt (fun t -> path_of id t.root <> None) model.tabs with
     | None -> model
     | Some t ->
-    (* remember position for undo-close: path, split orientation, cwd *)
-    (match path_of id t.root, find_parent id t.root, Hashtbl.find_opt registry id with
-     | Some path, Some (_, _), Some rt ->
-       let horizontal = match find_parent_orientation id t.root with Some h -> h | None -> true in
-       let cwd = local_cwd rt in
-       model.closed := (t.tab_id, path, horizontal, cwd) :: !(model.closed)
-     | _ -> ());
-    kill_pane id;
-    (match remove_leaf id t.root with
-     | None -> model
-     | Some root ->
-       let focus = if t.focus = id then first_pane root else t.focus in
+       (* Remember path, split orientation and cwd for undo-close. *)
+       (match path_of id t.root, Hashtbl.find_opt registry id with
+        | Some path, Some rt ->
+          let horizontal = Option.value ~default:true (find_parent_orientation id t.root) in
+          model.closed := (t.tab_id, Tiled (path,horizontal), local_cwd rt) :: !(model.closed)
+        | _ -> ());
+       kill_pane id;
+       let root = Option.value ~default:Empty (remove_leaf id t.root) in
        let tabs = List.map (fun x ->
          if x.tab_id = t.tab_id then
            let zoomed_pane = if x.zoomed_pane = id then 0 else x.zoomed_pane in
-           { x with root; focus; zoomed_pane }
+           let x = {x with root; zoomed_pane; landing=None} in
+           {x with focus=(if x.focus=id then fallback_focus x else x.focus)}
          else x) model.tabs in
-       { model with tabs; version = model.version + 1 }))
+       { model with tabs; version = model.version + 1 })
   | Tick -> { model with version = model.version + 1 }
   | Scroll_rows n ->
     let mx, my = !mouse_xy in
@@ -1016,7 +1168,7 @@ let rec update_inner model action =
   | Undo_close ->
     (match !(model.closed) with
      | [] -> model
-     | (tab_id, path, horizontal, cwd) :: rest ->
+     | (tab_id, placement, cwd) :: rest ->
        model.closed := rest;
        (* restore into the remembered tab when it still exists, else the active one *)
        let idx =
@@ -1027,12 +1179,15 @@ let rec update_inner model action =
        let id = fresh_id () in
        ignore (spawn_pane ~font_size:model.font_size ~cwd id 80 24);
        let tx = List.nth model.tabs idx in
-       let root = insert_at path horizontal (Leaf id) tx.root in
-       let tabs = List.mapi (fun i x -> if i = idx then { x with root; focus = id; zoomed_pane = 0 } else x) model.tabs in
-       { model with tabs; active = idx; version = model.version + 1 })
+       let t = match placement with
+         | Tiled (path,horizontal) -> {tx with root=insert_at path horizontal (Leaf id) tx.root}
+         | Floating p ->
+           let floats,layer = reserve_top tx.floating in
+           {tx with floating=floats @ [{p with pane=id; layer; minimized=false}]} in
+       replace_tab {model with active=idx} {t with focus=id; zoomed_pane=0; landing=None})
   | Balance ->
     let rec reset = function
-      | Leaf _ -> ()
+      | Leaf _ | Empty -> ()
       | Split (_, anim, a, b) -> anim.target <- 0.5; anim.closing_pane <- 0; reset a; reset b
     in
     reset (active_tab model).root;
@@ -1072,10 +1227,8 @@ let rec update_inner model action =
         | Some (id, _) -> update_inner model (Focus_pane id)))
   | Focus_pane id ->
     let t = active_tab model in
-    if t.focus <> id then begin
-      let tabs = List.mapi (fun i x -> if i = model.active then { x with focus = id } else x) model.tabs in
-      { model with tabs; version = model.version + 1 }
-    end else model
+    let t' = focus_tab t id in
+    if t.focus=t'.focus && t.floating==t'.floating then model else replace_tab model t'
   | Dead -> model
   | Dropped _ -> model
   | Badge badge -> { model with badge }
@@ -1109,7 +1262,6 @@ let metrics_for_font size = match Hashtbl.find_opt font_metrics_cache size with
     let metrics = cell_w, cell_h_px, cell_w_px in
     Hashtbl.add font_metrics_cache size metrics; metrics
 
-let strip_height = 34
 let card_margin = 6
 let card_padding = 9
 let inset = card_margin + 1 + card_padding
@@ -1144,6 +1296,7 @@ let compute_rects ?(zoomed_pane = 0) node =
   Hashtbl.reset pane_rects;
   divider_lanes := [];
   let rec go x y w h = function
+    | Empty -> ()
     | Leaf id -> Hashtbl.replace pane_rects id (x, y, w, h)
     | Split (horizontal, anim, a, b) ->
       let ratio = anim.cur in
@@ -1171,11 +1324,46 @@ let compute_rects ?(zoomed_pane = 0) node =
 
 let activate m =
   window_px := !(m.dimensions);
+  presented_find_rect := None;
   let t = active_tab m in
   compute_rects ~zoomed_pane:t.zoomed_pane t.root;
+  let ww,wh = !window_px in
+  let top = top_layer t.floating and slot = ref 0 in
+  let count = List.fold_left (fun n p -> if p.minimized then n+1 else n) 0 t.floating in
+  let rows = max 1 ((wh-strip_height-2) / 32) in
+  let needed_across = max 1 ((count+rows-1) / rows) in
+  let cap_w = max 1 (min 140 ((ww-8)/needed_across - 6)) in
+  let across = max 1 ((ww - 8) / (cap_w+6)) in
+  let panels = List.map (fun p ->
+    if p.minimized then begin
+      let i = !slot in incr slot;
+      {id=p.pane; kind=Capsule; z=top+2; frame=(8+i mod across*(cap_w+6),
+        max strip_height (wh-34-i/across*32), cap_w,26)}
+    end else begin
+      let x,y,w,h = panel_frame !window_px p in
+      let frame = x,y+strip_height,w,h in
+      Hashtbl.replace pane_rects p.pane frame;
+      {id=p.pane; kind=Free; z=p.layer; frame}
+    end) t.floating in
+  panel_surfaces := Option.fold ~none:panels ~some:(fun id ->
+    match Hashtbl.find_opt pane_rects id with
+    | Some frame -> {id; kind=Landing; z=top+1; frame} :: panels | None -> panels) t.landing;
   latest_model := Some m
 
+(* Layout is the source of truth during a native spring. Read only the
+   mounted floating surfaces, by indexed identifier, before routing input;
+   PTY sizing and model persistence continue to use target geometry. *)
+let use_presented_panels lookup =
+  if Option.exists (fun m -> m.find<>None) !latest_model then
+    presented_find_rect := lookup "find-bar";
+  panel_surfaces := List.map (fun s -> match lookup (surface_name s.id) with
+    | None -> s
+    | Some frame ->
+      if s.kind<>Capsule then Hashtbl.replace pane_rects s.id frame;
+      {s with frame}) !panel_surfaces
+
 let divider_at x y =
+  if surface_at x y <> None then None else
   let xi, yi = int_of_float x, int_of_float y in
   List.find_opt (fun d ->
     xi >= d.div_x && xi < d.div_x + d.div_w && yi >= d.div_y && yi < d.div_y + d.div_h) !divider_lanes
@@ -1212,7 +1400,7 @@ let any_animating models =
   List.exists (fun m ->
     List.exists (fun (t : tab) ->
       let rec go = function
-        | Leaf _ -> false
+        | Empty | Leaf _ -> false
         | Split (_, anim, a, b) ->
           anim.cur <> anim.target || anim.vel <> 0.0 || go a || go b
       in
@@ -1242,7 +1430,7 @@ let spring_tick dt anim =
 let tick_node_animations dt node =
   let dirty = ref false in
   let rec go = function
-    | Leaf _ -> ()
+    | Empty | Leaf _ -> ()
     | Split (_, anim, a, b) ->
       if anim_debug && (anim.cur <> anim.target || anim.vel <> 0.0) then
         Printf.eprintf "anim cur=%.4f target=%.2f vel=%.4f dt=%.4f closing=%d\n%!" anim.cur anim.target anim.vel dt anim.closing_pane;
@@ -1255,6 +1443,7 @@ let tick_node_animations dt node =
 let last_frame_time = ref 0.0
 
 let rec pane_exists id = function
+  | Empty -> false
   | Leaf x -> x = id
   | Split (_, _, a, b) -> pane_exists id a || pane_exists id b
 
@@ -1340,7 +1529,7 @@ let pump_global ?frame_dt ~now ~models ~focused () =
     end in
   List.iter (fun m ->
     let current = Option.exists (fun fm -> fm.dimensions == m.dimensions) focused in
-    List.iteri (fun i tb -> iter_panes (pump m current i tb) tb.root) m.tabs) models;
+    List.iteri (fun i tb -> iter_tab (pump m current i tb) tb) m.tabs) models;
   if animating && !total = 0 then 1 else !total
 
 
@@ -1550,7 +1739,8 @@ let sel_release_window () =
    lui's detail-target hit dispatch is unreliable for handlers nested
    under fully-tiled rows/columns, so the window driver routes every
    press/drag/release through here using the deterministic geometry we
-   compute ourselves. Priority: strip (y<34) → divider lanes → panes. *)
+   compute ourselves. Priority below the strip: floating surfaces (top
+   layer first), divider lanes, tiled panes. Menus and Find take priority. *)
 
 let strip_h = float strip_height
 let pill_start = 74
@@ -1653,6 +1843,8 @@ let find_box f =
 let find_hit x y =
   Option.bind !latest_model (fun m -> Option.bind m.find (fun f ->
     Option.bind (find_box f) (fun b ->
+      let b = match !presented_find_rect with Some (left,top,width,height) ->
+        {b with left;top;width;height} | None -> b in
       let dx = int_of_float (floor x) - b.left in
       if dx < 0 || dx >= b.width || y < float b.top || y >= float (b.top+b.height)
       then None else
@@ -1689,6 +1881,7 @@ let pill_at x y =
 (* what is currently being dragged at window level *)
 type win_drag =
   | Wd_none
+  | Wd_float of int * int * int          (* pane and local grab point *)
   | Wd_divider of div_lane * float
   | Wd_report of int * int
   | Wd_tab of int * float   (* index, pointer-to-pill-center offset *)
@@ -1698,15 +1891,19 @@ let win_drag = ref Wd_none
 let hover_header = ref (-1)
 let hover_control = ref (-1)
 let hover_lane : anim option ref = ref None
-let header_actions = [| "◫", Split_right; "⊟", Split_down; "⛶", Zoom_toggle; "×", Close_pane |]
-let control_width w = max 0 (min 21 ((w - 2 * inset - 12) / Array.length header_actions))
+let tiled_actions = [| "⧉", Float_pane; "◫", Split_right; "⊟", Split_down; "⛶", Zoom_toggle; "×", Close_pane |]
+let float_actions = [| "▤", Dock_pane; "−", Minimize_pane; "×", Close_pane |]
+let is_floating id = List.exists (fun s -> s.id=id && s.kind=Free) !panel_surfaces
+let header_actions id = if is_floating id then float_actions else tiled_actions
+let control_width w actions = max 0 (min 21 ((w - 2 * inset - 12) / Array.length actions))
 
 let header_at pid x y =
   match Hashtbl.find_opt pane_rects pid with
   | Some (px, py, w, _) when x >= float (px + inset) && x < float (px + w - inset)
     && y >= float (py + inset) && y < float (py + inset + header_height) ->
-    let width = control_width w in
-    let dx = int_of_float x - (px + w - inset - Array.length header_actions * width) in
+    let actions = header_actions pid in
+    let width = control_width w actions in
+    let dx = int_of_float x - (px + w - inset - Array.length actions * width) in
     Some (if dx >= 0 && width > 0 then dx / width else -1)
   | _ -> None
 
@@ -1718,8 +1915,10 @@ let menu_entries = function
   | Pane_menu pid ->
     let can_copy = match Hashtbl.find_opt registry pid with Some rt -> rt.sel <> None | _ -> false in
     ["Copy", (if can_copy then Some Copy else None); "Paste", Some Paste;
-     "Select All", Some Select_all; "", None; "Split Right", Some Split_right;
-     "Split Down", Some Split_down; "Toggle Zoom", Some Zoom_toggle; "Close Pane", Some Close_pane]
+     "Select All", Some Select_all; "", None] @
+    (if is_floating pid then ["Dock Pane", Some Dock_pane; "Minimize Pane", Some Minimize_pane]
+     else ["Split Right", Some Split_right; "Split Down", Some Split_down; "Toggle Zoom", Some Zoom_toggle]) @
+    ["Close Pane", Some Close_pane]
 
 let menu_row_height = function "", _ -> 7 | _ -> 24
 let menu_inset = 5
@@ -1797,7 +1996,9 @@ let win_mouse_down x y ~clicks ~button ~mods =
        let i = match pill_at x y with Some p -> p.index | None -> m.active in
        [menu_at (Tab_menu (List.nth m.tabs i).tab_id) x y]
      | _ -> [])
-  else match divider_at x y with
+  else match surface_at x y with
+  | Some {id;kind=Capsule;_} -> if button=1 then [Restore_pane id] else []
+  | _ -> (match divider_at x y with
     | Some d when button = 1 && d.div_anim.closing_pane = 0 ->
       if clicks = 2 then begin
         d.div_anim.target <- 0.5; d.div_anim.vel <- 0.; [Pumped 1]
@@ -1818,13 +2019,18 @@ let win_mouse_down x y ~clicks ~button ~mods =
           [Focus_pane pid; menu_at (Pane_menu pid) x y]
         else if button = 1 then begin
           match header_at pid x y with
-          | Some i when i >= 0 -> [Focus_pane pid; snd header_actions.(i)]
+          | Some i when i >= 0 -> [Focus_pane pid; snd (header_actions pid).(i)]
+          | Some _ when is_floating pid ->
+            let px,py,_,_ = Hashtbl.find pane_rects pid in
+            let x0 = int_of_float x and y0 = int_of_float y in
+            win_drag := Wd_float (pid,x0-px,y0-py);
+            [Focus_pane pid; Move_float (pid,px,py-strip_height)]
           | Some _ -> focus
           | None ->
             let uri = link_at pid rt x y mods in
             if uri <> "" then open_link uri else ignore (sel_press_window ~clicks x y);
             [Focus_pane pid; Pumped 1]
-        end else focus)
+        end else focus))
 
 let win_mouse_move x y ~mods =
   mouse_xy := x, y;
@@ -1850,7 +2056,7 @@ let win_mouse_move x y ~mods =
   hover_tab := hv; hover_header := pid; hover_control := control; hover_lane := anim;
   let shape = match lane with
     | Some d -> if d.div_horiz then "resize-x" else "resize-y"
-    | None when control >= 0 -> "hand"
+    | None when control >= 0 || Option.exists (fun s -> s.kind=Capsule) (surface_at x y) -> "hand"
     | None when y < strip_h || pid >= 0 -> "arrow"
     | None ->
       (match pane_at x y with
@@ -1862,6 +2068,8 @@ let win_mouse_move x y ~mods =
   set_cursor shape;
   let acts = ref [] in
   (match !win_drag with
+   | Wd_float (pid,dx,dy) ->
+     acts := [Move_float (pid,int_of_float x-dx,int_of_float y-dy-strip_height)]
    | Wd_report (pid, button) ->
      Option.iter (fun rt -> report_mouse pid rt x y mods 2 button) (Hashtbl.find_opt registry pid)
    | Wd_divider (d, grab_offset) ->
@@ -1900,6 +2108,10 @@ let win_mouse_up x y ~button ~mods =
   mouse_xy := x, y;
   let acts = ref [] in
   (match !win_drag with
+   | Wd_float (pid,dx,dy) when button=1 ->
+     win_drag := Wd_none;
+     acts := [Move_float (pid,int_of_float x-dx,int_of_float y-dy-strip_height)]
+   | Wd_float _ -> ()
    | Wd_report (pid, held) when held = button ->
      Option.iter (fun rt -> report_mouse pid rt x y mods 1 button) (Hashtbl.find_opt registry pid);
      win_drag := Wd_none
@@ -1916,7 +2128,13 @@ let auto_scroll_tick () =
   let x, y = !mouse_xy in
   !sel_active_pane >= 0 && sel_drag_window ~auto_scroll:true x y
 
-let pane_view _send ~font_size ~find ?(zoomed = false) pane_id focused =
+(* The positioned-overlay release admits Shadow on columns in the protocol,
+   but does not expose a column ~shadow label. Keep the existing card chrome. *)
+let with_shadow value child = custom (fun ctx parent ->
+  let node = mount ctx ?parent child in
+  Lui_ui.string_property ctx node Shadow value; node)
+
+let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
   | Some rt ->
@@ -1955,13 +2173,14 @@ let pane_view _send ~font_size ~find ?(zoomed = false) pane_id focused =
     in
     let w = match Hashtbl.find_opt pane_rects pane_id with Some (_, _, w, _) -> w | None -> 0 in
     let inner = max 0 (w - 2 * inset) in
-    let button_w = control_width w in
+    let actions = if floating then float_actions else tiled_actions in
+    let button_w = control_width w actions in
     let controls =
-      if !hover_header <> pane_id || button_w = 0 then [] else
+      if (not floating && !hover_header <> pane_id) || button_w = 0 then [] else
       Array.to_list (Array.mapi (fun i (glyph, _) ->
         text ~width:button_w ~height:header_height ~value:glyph ~text_alignment:`center
-          ~background:(if i = !hover_control then accent_bg () else "#00000000")
-          ~foreground:(muted ()) ~font_size:"12" ~white_space:`nowrap []) header_actions)
+          ~background:(if !hover_header=pane_id && i = !hover_control then accent_bg () else "#00000000")
+          ~foreground:(muted ()) ~font_size:"12" ~white_space:`nowrap []) actions)
     in
     let id part = Printf.sprintf "pane-%d-%s" pane_id part in
     let header = row ~accessibility_identifier:(id "header") ~height:header_height ~shrink:0. ~cross:`center
@@ -1978,19 +2197,20 @@ let pane_view _send ~font_size ~find ?(zoomed = false) pane_id focused =
     column ~grow:1. ~margin:card_margin
       ~background:(if focused then default_bg () else tone "#14151f" "#f6f6f2")
       ~corner_radius:8
-      ~shadow:"0 10 30 0 #000000cc"
       ~border_color:(if zoomed then "#6878e8" else if focused then focus_border () else card_border ())
       ~border_width:1
       ~padding:card_padding
-      [header; body]
+      [header; body] |> with_shadow "0 10 30 0 #000000cc"
 
 (* The split tree lays out recursively using the same divider and ratio
    rounding as the hit-test/PTY rectangles. *)
-let rec node_view send ~font_size ~find ~w ~h focus_id = function
+let rec node_view send ~font_size ~find ~landing ~w ~h focus_id = function
+  | Empty -> column ~grow:1. []
+  | Leaf id when landing=Some id -> column ~grow:1. []
   | Leaf id -> pane_view send ~font_size ~find id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
     let first, second = split_sizes (if horizontal then w else h) anim.cur in
-    let child extent = node_view send ~font_size ~find ~w:(if horizontal then extent else w)
+    let child extent = node_view send ~font_size ~find ~landing ~w:(if horizontal then extent else w)
       ~h:(if horizontal then h else extent) focus_id in
     let va = child first a and vb = child second b in
     let active = match !hover_lane with Some a -> a == anim | None -> false in
@@ -2067,14 +2287,15 @@ let context_view menu =
   row ~cross:`start [
     column ~accessibility_identifier:"context-menu" ~width:menu_width ~height ~margin_left:x ~margin_top:y
       ~padding:(menu_inset - 1) ~background:(panel ()) ~border_width:1
-      ~border_color:(focus_border ()) ~corner_radius:7 ~shadow:"0 5 14 0 #00000099"
+      ~border_color:(focus_border ()) ~corner_radius:7
       (List.map (fun ((label, action) as entry) ->
         if label = "" then column ~height:(menu_row_height entry) ~main:`center
           [row ~height:1 ~background:(card_border ()) []]
         else row ~height:(menu_row_height entry) ~cross:`center ~padding_horizontal:7
           ~background:(if hit = Some entry && action <> None then accent_bg () else "#00000000")
           ~corner_radius:4 [text ~value:label ~font_size:"12"
-            ~foreground:(if action = None then subtle () else chrome_fg ()) []]) entries)]
+            ~foreground:(if action = None then subtle () else chrome_fg ()) []]) entries)
+      |> with_shadow "0 5 14 0 #00000099"]
 
 let find_view send f b =
   let lbl name width value = text ~value ~accessibility_identifier:name ~width ~height:b.height
@@ -2094,6 +2315,26 @@ let find_view send f b =
      control "find-next" "Next match" "↓" (Find_step false);
      control "find-close" "Close Find" "×" Find_close]]
 
+let panel_motion = {Lui_motion.spatial_default with channels=[Position]}
+
+let surface_view m send s =
+  let x,y,w,h = s.frame in
+  let name = surface_name s.id in
+  let motion = match !win_drag with Wd_float (id,_,_) when id=s.id -> None | _ -> Some panel_motion in
+  let child = match s.kind with
+    | Capsule ->
+      let title = Option.fold ~none:"shell" ~some:pane_title (Hashtbl.find_opt registry s.id) in
+      column ~key:name ~accessibility_identifier:name ~width:w ~height:h ~main:`center
+        ~background:(panel ()) ~border_width:1 ~border_color:(focus_border ()) ~corner_radius:13
+        [text ~value:title ~foreground:(chrome_fg ()) ~font_size:"12" ~text_alignment:`center
+           ~white_space:`nowrap ~truncate:true []]
+    | Free | Landing ->
+      column ~key:name ~accessibility_identifier:name ~width:w ~height:h
+        [pane_view send ~font_size:m.font_size ~find:m.find ~floating:(s.kind=Free)
+           s.id (s.id=(active_tab m).focus)] in
+  overlay_child ~x:(float x) ~y:(float (y-strip_height)) ~layer:s.z
+    ~clamp_to_overlay:(s.kind=Capsule) ?motion child
+
 let view _ctx model_s send : t =
   column ~grow:1.
     [ reactive
@@ -2103,27 +2344,28 @@ let view _ctx model_s send : t =
            let w, h = !window_px in
            let content =
              if t.zoomed_pane <> 0 && pane_exists t.zoomed_pane t.root then
-               pane_view send ~font_size:m.font_size ~find:m.find ~zoomed:true t.zoomed_pane true
+               pane_view send ~font_size:m.font_size ~find:m.find ~zoomed:true t.zoomed_pane (t.focus=t.zoomed_pane)
              else
-               node_view send ~font_size:m.font_size ~find:m.find ~w ~h:(max 0 (h - strip_height)) t.focus t.root
+               node_view send ~font_size:m.font_size ~find:m.find ~landing:t.landing
+                 ~w ~h:(max 0 (h - strip_height)) t.focus t.root
            in
+           let surfaces = List.sort (fun a b -> compare a.id b.id) !panel_surfaces in
+           let palette_layer = top_layer t.floating+3 in
+           let overlays = List.map (overlay_child ~layer:palette_layer) (palette_view m send) in
            let base = column ~grow:1. ~background:(tone "linear-gradient(165deg, #20243f, #0b0c16)"
              "linear-gradient(165deg, #e9ecf7, #d8dce7)")
              [ strip_view m send;
                overlay ~grow:1.
-                 (content :: palette_view m send) ] in
-           let base = match m.find with
-             | Some f -> (match find_box f with None -> base
-               | Some b -> overlay ~grow:1. [base; find_view send f b])
-             | None -> base in
-           match m.menu with None -> base | Some menu -> overlay ~grow:1. [base; context_view menu])
+                 (content :: List.map (surface_view m send) surfaces @ overlays) ] in
+           let find = Option.bind m.find (fun f -> Option.map (find_view send f) (find_box f)) in
+           overlay ~grow:1. (base :: Option.to_list find @ Option.to_list (Option.map context_view m.menu)))
         model_s ]
 
 let update model action =
   activate model;
   let m = update_inner model action in
+  activate m;
   let t = active_tab m in
-  compute_rects ~zoomed_pane:t.zoomed_pane t.root;
   sync_sizes ();
   let m = match m.find with
     | Some f when t.focus <> f.owner || m.palette_open -> {m with find=None}

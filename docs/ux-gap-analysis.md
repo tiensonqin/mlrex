@@ -7,6 +7,8 @@ explicitly marked unverified.
 
 This is the original audit. For the implemented Wave 2/3 behaviors, including
 current shortcuts, geometry and regression checks, see [API migrations](api-migrations.md).
+The floating-pane gap in this historical audit is now implemented; see
+[Floating panes](api-migrations.md#floating-panes) for the v1 scope.
 
 Legend: **[lui]** = framework-layer capability to build into lui ·
 **[app]** = mlrex application-layer work · **[bug]** = defect, not a feature gap

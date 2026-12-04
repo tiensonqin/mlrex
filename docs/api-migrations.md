@@ -1,5 +1,64 @@
 # Terminal and pane input changes
 
+## Floating panes
+
+**⌥⌘Return** moves the focused terminal between tiles and a floating card
+in the same tab. The original PTY, process and scrollback move with it.
+Docking splits the tiled root to the right, or fills an empty root. You
+can float the only tile; no replacement shell is spawned. **New Floating
+Pane** starts a *new* shell instead. The palette also has **Float Pane**,
+**Dock Pane**, **Minimize Pane**, **Minimize All Floating Panes**, and
+**Restore All Floating Panes**. “All” operates on the active tab only;
+**⌃⌥⌘Return** is the shortcut for minimizing all its floating panes.
+
+* Click a card to focus it and bring it above other cards. Drag its title
+  to move it; enough of the header stays reachable to drag it back.
+  Floating headers offer dock, minimize and close. The tiled header now
+  also offers float. Card edges do not resize panes in this release.
+* **⌥⌘M** minimizes the focused floating pane. Its titled capsule sits
+  above the cards at the bottom left. Click the capsule to restore its
+  saved position and dimensions. The hidden shell keeps running at its
+  last terminal size. With every pane minimized and no tiles, typing is
+  ignored until a pane is restored or created.
+* Closing a floating pane and undoing with **⇧⌘T** opens a fresh shell in
+  the remembered local directory, at the same floating position and size.
+  As with tiled undo-close, this is not process or scrollback recovery.
+
+### Session compatibility
+
+Tile-only saves still use version 1; **no migration is needed** to open an
+existing session. A save containing floating panes uses `"version": 2` so
+older builds reject it rather than silently discarding terminals. A tab's
+optional `floating` array contains normal pane IDs and optional `cwd` plus
+the **restored**, not capsule, geometry. `x` and `y` are logical pixels
+from the content overlay's upper-left corner, **below** the tab strip.
+`layer` controls stacking; the stack is independent of array order.
+`tree` may be `null` if the tab contains only floating panes. `focus: 0`
+means no visible terminal. Dock-in-flight saves the destination tiled tree.
+
+For example, to float pane 2 from the version-1 example below, change the
+session version to 2 and replace that tab with:
+
+```json
+{
+  "title": "Build", "focus": 2, "zoom": 0,
+  "tree": {"pane": 1, "cwd": "/tmp"},
+  "floating": [{"pane": 2, "x": 32, "y": 24, "width": 520, "height": 360,
+                "layer": 1, "minimized": false}]
+}
+```
+
+### Automation
+
+`MLREX_SCRIPT` now accepts `newfloat`, `float`, `dock`, `minimize`,
+`restore` (first minimized capsule in the tab), `minimizeall`, `restoreall`,
+`cmd-alt-enter` and `cmd-alt-m`. For example, `float,minimize,restore,dock`
+round-trips the initial shell without creating another. `inspect` reports
+model geometry and the presented `floating-ID` rectangle (window coordinates,
+including the strip). For headless motion tests, `MLREX_SCRIPT_STEP=2`
+advances two 60 Hz frames between actions instead of the default 20.
+Run `python3 test/test_floating.py` after `dune build` to verify.
+
 ## Wave 2 / Wave 3
 
 ### Terminal behavior

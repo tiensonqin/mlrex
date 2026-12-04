@@ -29,11 +29,10 @@ static void unify_one(id win) {
   ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setMovable:"), 0);
 }
 
-static void strip_close_shortcut(id app) {
-  /* SDL's default menus carry File→Close on cmd-w: AppKit performs
-     close on the key window before the event ever reaches SDL, so the
-     terminal never sees it. Walk the menu tree and clear any cmd-w
-     key equivalent — pane closing is handled in OCaml. */
+static void reserve_pane_shortcuts(id app) {
+  /* AppKit menu equivalents run before SDL receives the key. Keep
+     Cmd-W and Option-Cmd-M for pane commands without taking Cmd-M
+     away from the native window's Minimize item. */
   typedef id (*msg_id)(id, SEL);
   typedef long (*msg_len)(id, SEL);
   id menu = ((msg_id)objc_msgSend)(app, sel_registerName("mainMenu"));
@@ -57,7 +56,10 @@ static void strip_close_shortcut(id app) {
       if (((msg_len)objc_msgSend)(ke, sel_registerName("length")) == 1) {
         unsigned short c = ((unsigned short (*)(id, SEL, unsigned long))objc_msgSend)(
             ke, sel_registerName("characterAtIndex:"), 0);
-        if (c == 'w')
+        unsigned long modifiers = ((unsigned long (*)(id, SEL))objc_msgSend)(
+            sit, sel_registerName("keyEquivalentModifierMask"));
+        const unsigned long option_command = (1UL << 19) | (1UL << 20);
+        if (c == 'w' || (c == 'm' && modifiers == option_command))
           ((void (*)(id, SEL, id))objc_msgSend)(sit, sel_registerName("setKeyEquivalent:"), empty);
       }
     }
@@ -73,7 +75,7 @@ CAMLprim value mlwin_unify(value unit) {
   ((msg_l)objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
   typedef void (*msg_b)(id, SEL, int);
   ((msg_b)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), 1);
-  strip_close_shortcut(app);
+  reserve_pane_shortcuts(app);
   id wins = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
   long n = ((long (*)(id, SEL))objc_msgSend)(wins, sel_registerName("count"));
   for (long i = 0; i < n; i++) {

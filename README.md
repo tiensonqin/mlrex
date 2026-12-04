@@ -1,7 +1,9 @@
 # mlrex
 
 A GPU-native terminal in OCaml, built on [lui](https://github.com/logseq/lui)'s
-self-drawn native backend — tabs, split panes, and spring-animated layout.
+self-drawn native backend — tabs, split panes, and draggable floating terminals.
+Press ⌥⌘Return to float or dock a pane, and ⌥⌘M to minimize a floating pane.
+Click its capsule to restore it. See [Floating panes](docs/api-migrations.md#floating-panes).
 
 Design targets and the interaction research behind them: [docs/ux-comparison.md](docs/ux-comparison.md).
 

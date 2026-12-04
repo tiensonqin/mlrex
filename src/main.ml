@@ -181,6 +181,14 @@ let pending : Terminal_app.action Queue.t = Queue.create ()
 let surface_time_s (s : surf) =
   if !headless then float s.driver.frame /. 60. else perf_s ()
 
+(* Router and dock handoff use the last painted frame, not the spring
+   target. Native rects are device pixels; SDL events are logical points. *)
+let panel_rect (s : surf) name =
+  Option.bind (Lui_store.find_identifier (Lui_host.store s.host) name) (fun node ->
+    Option.map (fun (r : Lui_scene.rect) ->
+      let px v = Float.to_int (Float.round (v /. Multi.scale s)) in
+      px r.x, px r.y, px r.w, px r.h) (Lui_host.presented_rect s.host node))
+
 let drawable (s : surf) =
   (* Under the dummy driver this may report 0x0; fall back to the
      logical size so layout still gets a sane extent. *)
@@ -465,6 +473,15 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
         dispatches — apply them like any other Ui action *)
      let repaint_start = perf_s () in
      apply_actions s (snd (Assembly.repaint s.driver.asm));
+     let model = Lui_app.model d.app in
+     Option.iter (fun pid ->
+       Terminal_app.activate model;
+       let placed = panel_rect s (Terminal_app.surface_name pid)
+       and target = Hashtbl.find_opt Terminal_app.pane_rects pid in
+       match placed,target with
+       | Some (x,y,_,_), Some (tx,ty,_,_) when abs (x-tx)>1 || abs (y-ty)>1 -> ()
+       | _ -> ignore (Lui_app.send d.app (Terminal_app.Finish_dock pid)))
+       (Terminal_app.active_tab model).landing;
      let repaint_ms = (perf_s () -. repaint_start) *. 1000. in
      ignore (Lui_a11y.sync
        ~visibility_changed:(Assembly.take_fitting_visibility_changes d.asm) d.a11y);
@@ -922,6 +939,7 @@ let handle_input (s : surf) input =
   let send a = ignore (Lui_app.send s.driver.app a) in
   let model = Lui_app.model s.driver.app in
   Terminal_app.activate model;
+  Terminal_app.use_presented_panels (panel_rect s);
   (* Only one consumer per event: e.g. generic editable-field Cmd-V
      must not paste unbracketed bytes in addition to the terminal paste. *)
   match input with
@@ -984,11 +1002,18 @@ let script_input (s : surf) action =
     Option.iter (fun n -> if n >= 0 && n <= 3600 then
       headless_elapsed := !headless_elapsed +. float n) (int_of_string_opt seconds)
   | ["closewindow"] -> request_close s.Multi.id
+  | ["restore"] ->
+    let t = Terminal_app.active_tab m in
+    Option.iter (fun (p : Terminal_app.floating) -> send (Terminal_app.Restore_pane p.pane))
+      (List.find_opt (fun (p : Terminal_app.floating) -> p.minimized) t.floating)
   | ["inspect"] ->
     let t = Terminal_app.active_tab m in
     log "inspect active=%d focus=%d tabs=%d menu=%b zoom=%d" m.active t.focus
       (List.length m.tabs) (m.menu <> None) t.zoomed_pane;
     log "cursor=%s" !(Terminal_app.cursor_shape);
+    List.iter (fun (p : Terminal_app.floating) ->
+      log "float pane=%d x=%d y=%d width=%d height=%d layer=%d minimized=%b"
+        p.pane p.x p.y p.width p.height p.layer p.minimized) t.floating;
     log "settings font=%S size=%d theme=%s" Terminal_app.font_family m.font_size
       (if !(Terminal_app.light) then "light" else "dark");
     Option.iter (fun (f : Terminal_app.find) ->
@@ -1023,6 +1048,8 @@ let script_input (s : surf) action =
       else if c = '0' then 39 else 4 + Char.code c - Char.code 'a' in
     input (Input.Key_down (Input.key_of_sdl_scancode sc, {mods with meta = true}, false))
   | ["enter"] -> input (Input.Key_down (Return, mods, false))
+  | ["cmd-alt-enter"] -> input (Input.Key_down (Return, {mods with meta=true; alt=true}, false))
+  | ["cmd-alt-m"] -> input (Input.Key_down (Input.key_of_sdl_scancode 16, {mods with meta=true; alt=true}, false))
   | ["shift-enter"] -> input (Input.Key_down (Return, {mods with shift=true}, false))
   | ["escape"] -> input (Input.Key_down (Escape, mods, false))
   | ["rename"] -> send Terminal_app.Rename_tab
@@ -1169,6 +1196,10 @@ let () =
      show_models (List.init c.windows (fun _ ->
        let m = Terminal_app.initial () in m.dimensions := c.width,c.height; m)));
   if not !headless then setup_shell ();
+  let script = Sys.getenv_opt "MLREX_SCRIPT" |> Option.fold ~none:[||]
+    ~some:(fun s -> Array.of_list (String.split_on_char ',' s)) in
+  let script_step = match Option.bind (Sys.getenv_opt "MLREX_SCRIPT_STEP") int_of_string_opt with
+    | Some n when !headless && n > 0 -> n | _ -> 20 in
   frames_target := c.headless_frames;
   let e = Sdl.Event.create () in
   let continue () =
@@ -1218,12 +1249,10 @@ let () =
        Printf.eprintf "inject fire iter=%d\n%!" !iter_no;
        Terminal_app.inject_input_debug bytes
      | _ -> ());
-    (match Sys.getenv_opt "MLREX_SCRIPT" with
-     | Some script when !iter_no >= 10 && !iter_no mod 20 = 10 ->
-       let actions = String.split_on_char ',' script in
-       let idx = (!iter_no - 10) / 20 in
-       if idx < List.length actions then begin
-         let act = match List.nth actions idx with
+    (if !iter_no >= 10 && (!iter_no-10) mod script_step=0 then
+       let idx = (!iter_no - 10) / script_step in
+       if idx < Array.length script then begin
+         let act = match script.(idx) with
            | "newtab" -> Some Terminal_app.New_tab
            | "closetab" -> Some Terminal_app.Close_tab
            | "split" -> Some Terminal_app.Split_right
@@ -1231,6 +1260,8 @@ let () =
            | "nexttab" -> Some Terminal_app.Next_tab
            | "closepane" -> Some Terminal_app.Close_pane
            | "undo" -> Some Terminal_app.Undo_close
+           | ("float" | "newfloat" | "dock" | "minimize" | "minimizeall" | "restoreall") as tag ->
+             Some (Terminal_app.cmd_action tag)
            | "palette" -> Some Terminal_app.Palette_toggle
            | "scrollup" -> Some (Terminal_app.Scroll_rows 5)
            | "scrolldown" -> Some (Terminal_app.Scroll_rows (-5))
@@ -1243,9 +1274,8 @@ let () =
            (match Multi.first windows with
             | Some st -> ignore (Lui_app.send st.driver.app a)
             | None -> ())
-         | None -> Option.iter (fun st -> script_input st (List.nth actions idx)) (Multi.first windows)
-       end
-     | _ -> ());
+         | None -> Option.iter (fun st -> script_input st script.(idx)) (Multi.first windows)
+       end);
     if !headless && !iter_no = 1 then begin
       (match Multi.first windows with
        | Some s -> inject_drops s
@@ -1286,11 +1316,8 @@ let () =
        in unfocused tabs, and test injection all need a bounded wait *)
     wait_ms := Float.min !wait_ms 250.;
     (* keep the loop turning while scripted test actions remain *)
-    (match Sys.getenv_opt "MLREX_SCRIPT" with
-     | Some script ->
-       let n = List.length (String.split_on_char ',' script) in
-       if (!iter_no - 10) / 20 < n then wait_ms := Float.min !wait_ms 100.
-     | None -> ());
+    if Array.length script > 0 && (!iter_no - 10) / script_step < Array.length script
+    then wait_ms := Float.min !wait_ms 100.;
     if Terminal_app.any_animating ms then wait_ms := Float.min !wait_ms 16.;
     if not !headless && continue () then begin
       Lui_metal.set_sdl_waiting true;
