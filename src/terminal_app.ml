@@ -230,11 +230,12 @@ type node =
 let spring at = {cur=at; target=at; vel=0.; closing_pane=0; px_extent=0}
 type frame = int * int * int * int
 type transition = { source : (int,frame) Hashtbl.t; progress : anim }
+type pan_sample = { delta : float; time : float }
 type strip_motion = {
-  offset : anim; mutable pan_wait : float; mutable transition : transition option;
+  offset : anim; mutable pan_until : float option; mutable transition : transition option;
   mutable metrics : (int * int) option;
 }
-let strip_motion px = {offset=spring (float px); pan_wait=0.; transition=None; metrics=None}
+let strip_motion px = {offset=spring (float px); pan_until=None; transition=None; metrics=None}
 
 (* In a binary tiled layout a rectangular stack is the largest subtree of
    up/down splits containing the anchor. Never flatten a sideways fork:
@@ -387,8 +388,8 @@ type action =
   | Split_right | Split_down
   | Split_left | Split_up
   | Move_tab of int
-  | Toggle_layout | Move_pane of string | Peek of int | Pan_strip of float | Focus_edge of bool
-  | Toggle_column_scroll | Pan_column of float
+  | Toggle_layout | Move_pane of string | Peek of int | Pan_strip of pan_sample | Focus_edge of bool
+  | Toggle_column_scroll | Pan_column of pan_sample
   | Close_pane
   | New_floating_pane | Float_pane | Dock_pane | Finish_dock of int
   | Minimize_pane | Restore_pane of int | Minimize_all | Restore_all
@@ -548,15 +549,23 @@ let vertical_axis m col =
   {item=(if scroll_row_height=0 then content else scroll_row_height); view; count=List.length col.rows}
 
 let limit_offset axis px = Float.max 0. (Float.min px (float (axis.count * axis.item - axis.view)))
-let boundary item px = Float.round (px /. float item) *. float item
+(* Compare reachable positions: the last interval can be shorter than an
+   item. Return the column/row origin for the session format; scroll_to
+   clamps that origin to the trailing edge of the live viewport. *)
+let snap_origin axis px =
+  let px = limit_offset axis px and item = float axis.item in
+  let lo = floor (px /. item) *. item in
+  let hi = lo +. item in
+  if px = lo || px -. lo < limit_offset axis hi -. px then lo else hi
+
 let scroll_to motion axis px =
-  motion.pan_wait <- 0.;
+  motion.pan_until <- None;
   motion.offset.target <- limit_offset axis px
 
-let direct_pan motion axis delta =
+let direct_pan motion axis sample =
   let a = motion.offset in
-  a.cur <- limit_offset axis (a.cur +. delta); a.target <- a.cur; a.vel <- 0.;
-  motion.pan_wait <- 0.12
+  a.cur <- limit_offset axis (a.cur +. sample.delta); a.target <- a.cur; a.vel <- 0.;
+  motion.pan_until <- Some (sample.time +. 0.200)
 
 let reveal_item motion axis index =
   motion.offset.target <- limit_offset axis motion.offset.target;
@@ -613,16 +622,17 @@ module Session = struct
       visit t.root;
       Option.map (fun id ->
         let axis = vertical_axis m col and motion = col.vertical in
-        let px = if motion.pan_wait>0. then boundary axis.item motion.offset.cur else motion.offset.target in
+        let px = if motion.pan_until<>None then snap_origin axis motion.offset.cur else motion.offset.target in
         "column_scroll",Obj ["pane",Int id; "offset",Int (int_of_float (limit_offset axis px))])
         (List.find_opt (fun id -> not (Hashtbl.mem closing id)) col.rows)) in
     let tab (t:tab) = Obj (["title",Str t.custom_title; "tree",encode_node t.root;
                      "layout_mode",Str (layout_name t.layout);
                      "focus",Int t.focus; "zoom",Int t.zoomed_pane] @
-                     (if t.layout = Tile then [] else
+                     (if t.layout = Tile then [] else let cols = columns_of t.root in
                        ["columns",Arr (List.map (fun stack -> Arr (List.map (fun id -> Int id) stack))
-                                           (columns_of t.root));
-                        "viewport_offset",Int (int_of_float (boundary (column_width m) t.motion.offset.target))]) @
+                                           cols);
+                        "viewport_offset",Int (int_of_float (snap_origin
+                          (horizontal_axis m (List.length cols)) t.motion.offset.target))]) @
                      Option.to_list (column t) @
                      (if t.floating=[] then [] else ["floating",Arr (List.map panel t.floating)])) in
     Obj ["width",Int w; "height",Int h; "active",Int m.active; "tabs",Arr (List.map tab m.tabs)]
@@ -1030,9 +1040,11 @@ let pane_sizes : (int, int * int) Hashtbl.t = Hashtbl.create 8
    index excludes departing panes and floats; the latter are hit first in
    window coordinates, even when their native overlay is in flight. *)
 let strip_hit_rects : (int,frame) Hashtbl.t = Hashtbl.create 8
-let projected_offset = ref None
+let projected_offset : float option ref = ref None
 let column_hit_rects : (int,frame) Hashtbl.t = Hashtbl.create 8
-let projected_column : (frame * int) option ref = ref None
+let projected_column : (frame * float) option ref = ref None
+let rounded px = int_of_float (Float.round px)
+let subpixel px = px -. Float.round px
 let mouse_xy = ref (0.0, 0.0)
 
 type surface_kind = Free | Capsule | Landing
@@ -1126,14 +1138,14 @@ let pane_at x y =
   | None ->
     let column = match !projected_column with
       | Some (bounds,dy) when contains bounds x y ->
-        hit column_hit_rects ~skip:(fun _ -> false) x (y+.float dy)
+        hit column_hit_rects ~skip:(fun _ -> false) x (y+.dy)
       | _ -> None in
     match column with Some _ -> column | None ->
     let skip = match !projected_column with None -> (fun _ -> false)
       | Some _ -> Hashtbl.mem column_hit_rects in
     match !projected_offset with
     | None -> hit pane_rects ~skip x y
-    | Some dx -> hit strip_hit_rects ~skip (x+.float dx) y
+    | Some dx -> hit strip_hit_rects ~skip (x+.dx) y
 
 let toggle_zoom m =
   let t = active_tab m in
@@ -1237,7 +1249,7 @@ let rec update_inner model action =
     let t = active_tab model in
     let layout = if t.layout=Tile then Scroll else Tile in
     if layout=Tile then begin
-      let a = t.motion.offset in a.cur <- 0.; a.target <- 0.; a.vel <- 0.; t.motion.pan_wait <- 0.
+      let a = t.motion.offset in a.cur <- 0.; a.target <- 0.; a.vel <- 0.; t.motion.pan_until <- None
     end;
     replace_tab model {t with layout; zoomed_pane=0}
   | Toggle_column_scroll ->
@@ -1785,12 +1797,12 @@ let compute_rects m t =
       let metrics = Some (target_h,axis.item) in
       if c.vertical.metrics<>None && c.vertical.metrics<>metrics then reveal m t;
       c.vertical.metrics <- metrics;
-      let dy = int_of_float (Float.round (limit_offset {axis with view=h} c.vertical.offset.cur)) in
+      let dy = limit_offset {axis with view=h} c.vertical.offset.cur in
       projected_column := Some ((x,y,w,h),dy);
       List.iteri (fun i id ->
         let top = y + i*axis.item in
         Hashtbl.replace column_hit_rects id (x,top,w,axis.item);
-        Hashtbl.replace pane_rects id (x,top-dy,w,axis.item);
+        Hashtbl.replace pane_rects id (x,top-rounded dy,w,axis.item);
         Hashtbl.replace pane_sizes id (target_w,axis.item)) c.rows
     | Empty -> ()
     | Leaf id ->
@@ -1847,7 +1859,7 @@ let layout_tiles m t =
   end;
   if strip || (transition<>None && t.zoomed_pane=0) then begin
     let cols = if strip then columns_of t.root else [] in
-    let offset = if strip then int_of_float (Float.round (Float.max 0. t.motion.offset.cur)) else 0 in
+    let offset = if strip then Float.max 0. t.motion.offset.cur else 0. in
     projected_offset := Some offset;
     divider_lanes := [];
     (* On a strip -> tiled transition the arriving sidebar also has a
@@ -1865,10 +1877,10 @@ let layout_tiles m t =
         | Some tr ->
           let src = Option.value ~default:fallback (Hashtbl.find_opt tr.source id) in
           lerp_rect (Float.max 0. (Float.min 1. tr.progress.cur)) src target in
-      Hashtbl.replace pane_rects id (x-offset,y,w,h);
+      Hashtbl.replace pane_rects id (x-rounded offset,y,w,h);
       (match !projected_column with
        | Some (_,dy) when Hashtbl.mem column_hit_rects id ->
-         Hashtbl.replace column_hit_rects id (x,y+dy,w,h)
+         Hashtbl.replace column_hit_rects id (x,y+rounded dy,w,h)
        | _ -> ());
       if hit then Hashtbl.replace strip_hit_rects id frame in
     if strip then begin
@@ -1962,9 +1974,26 @@ let sync_sizes () =
 
 (* ---------- per-frame pump ---------- *)
 
+(* The quiet interval needs one timer wake, not a repaint every refresh.
+   Use the packet clock: a late frame must not subtract time that elapsed
+   before the most recent wheel event. *)
+let service_pan_deadlines m ~now =
+  let next = ref Float.infinity in
+  let service motion axis = match motion.pan_until with
+    | None -> ()
+    | Some deadline when now < deadline -> next := min !next deadline
+    | Some _ ->
+      let axis = axis () in
+      scroll_to motion axis (snap_origin axis motion.offset.cur);
+      layout_dirty := true in
+  List.iter (fun t ->
+    service t.motion (fun () -> horizontal_axis m (List.length (columns_of t.root)));
+    Option.iter (fun c -> service c.vertical (fun () -> vertical_axis m c)) t.column_scroll) m.tabs;
+  !next
+
 let animating m =
-  let moving motion = motion.pan_wait>0. || motion.offset.cur<>motion.offset.target ||
-    motion.offset.vel<>0. in
+  let moving motion = motion.pan_until=None &&
+    (motion.offset.cur<>motion.offset.target || motion.offset.vel<>0.) in
   List.exists (fun (t : tab) ->
       let rec go = function
         | Empty | Leaf _ -> false
@@ -2006,7 +2035,6 @@ let spring_tick dt anim collapse =
 let step_animations m ~dt =
   let slowmo = match Option.bind (Sys.getenv_opt "MLREX_SLOWMO") float_of_string_opt with
     | Some n when Float.is_finite n && n > 0. -> n | _ -> 1. in
-  let elapsed = dt in
   let dt = dt /. slowmo in
   let dirty = ref false in
   let collapsed = ref [] in
@@ -2018,17 +2046,10 @@ let step_animations m ~dt =
       if spring_tick dt anim (fun pane -> collapsed := pane :: !collapsed) then dirty := true;
       go a; go b
   in
-  let step_viewport motion get_axis =
-    if motion.pan_wait>0. then begin
-      motion.pan_wait <- max 0. (motion.pan_wait -. elapsed);
-      if motion.pan_wait=0. then begin
-        let axis = get_axis () in scroll_to motion axis (boundary axis.item motion.offset.cur);
-        layout_dirty := true
-      end
-    end;
+  let step_viewport motion =
     let a = motion.offset in
     let before = a.cur -. a.target in
-    if spring_tick dt a ignore then begin
+    if motion.pan_until=None && spring_tick dt a ignore then begin
       dirty := true;
       (* A scroll ends at the requested edge rather than exposing a sliver
          of empty strip on the spring's first overshoot. *)
@@ -2037,8 +2058,8 @@ let step_animations m ~dt =
   List.iter (fun (t : tab) ->
     go t.root;
     let motion = t.motion in
-    step_viewport motion (fun () -> horizontal_axis m (List.length (columns_of t.root)));
-    Option.iter (fun c -> step_viewport c.vertical (fun () -> vertical_axis m c)) t.column_scroll;
+    step_viewport motion;
+    Option.iter (fun c -> step_viewport c.vertical) t.column_scroll;
     Option.iter (fun tr ->
       ignore (spring_tick dt tr.progress ignore); dirty := true;
       if tr.progress.cur=tr.progress.target && tr.progress.vel=0. then begin
@@ -2469,12 +2490,15 @@ let find_hit x y =
         else if dx < b.width - b.button then Some (Find_step false)
         else Some Find_close))))
 
-let win_wheel dx dy mods =
+let win_wheel ~now dx dy mods =
   let x, y = !mouse_xy in
   if find_hit x y <> None || Option.exists (fun m -> m.menu <> None || m.palette_open) !latest_model then [] else
-  let pan = dx<>0. && y>=float strip_height && surface_at x y=None &&
-    Option.exists (fun m -> let t=active_tab m in t.layout=Scroll && t.zoomed_pane=0) !latest_model in
-  let pan_y = dy<>0. && not mods.shift && surface_at x y=None &&
+  (* A diagonal gesture may briefly produce packets on only the other axis.
+     Keep its existing pan alive without taking that axis from the grid. *)
+  let pan = y>=float strip_height && surface_at x y=None &&
+    Option.exists (fun m -> let t=active_tab m in t.layout=Scroll && t.zoomed_pane=0 &&
+      (dx<>0. || (dy<>0. && t.motion.pan_until<>None))) !latest_model in
+  let pan_y = not mods.shift && surface_at x y=None &&
     (match !projected_column,!latest_model with
      | Some (((_,top,_,height) as bounds),_),Some m when contains bounds x y ->
        let col = Option.get (active_tab m).column_scroll in
@@ -2483,8 +2507,9 @@ let win_wheel dx dy mods =
           Partial cards, the header, and an in-flight gesture pan the strip.
           Shift always goes through the normal terminal scrollback path. *)
        let hovered = pane_at x y in
+       (dy<>0. || (dx<>0. && motion.pan_until<>None)) &&
        axis.item * axis.count > height && Option.exists (Hashtbl.mem column_hit_rects) hovered &&
-       not (motion.pan_wait=0. && motion.offset.cur=motion.offset.target && motion.offset.vel=0. &&
+       not (motion.pan_until=None && motion.offset.cur=motion.offset.target && motion.offset.vel=0. &&
          Option.exists (fun id ->
            match Hashtbl.find_opt registry id,Hashtbl.find_opt pane_rects id with
            | Some rt,Some (_,py,_,h) when cell_at_pixel id rt x y<>None ->
@@ -2510,8 +2535,13 @@ let win_wheel dx dy mods =
         Mlterm.scroll_delta rt.term (-rows);
         [Pumped 1]
       end else []) in
-  if pan then Pan_strip (dx *. 48.) :: terminal
-  else if pan_y then Pan_column (-.dy *. 48.) :: terminal else terminal
+  (* SDL3's Cocoa_HandleMouseWheel sends (-scrollingDeltaX, scrollingDeltaY)
+     times 0.1 for precise wheels. Undo only its unit conversion, preserving
+     the user's natural-scroll direction. SDL doesn't tag detents separately.
+     Terminal row/report routing above intentionally stays in SDL units. *)
+  let points d = {delta=d *. 10.; time=now} in
+  if pan then Pan_strip (points dx) :: terminal
+  else if pan_y then Pan_column (points (-.dy)) :: terminal else terminal
 
 let pill_at strip x y =
   if y < 4. || y >= strip_h -. 4. then None else
@@ -2915,23 +2945,24 @@ let pane_view _send ~font_size ~find ~marked ?(zoomed = false) ?(floating=false)
       [header; body] |> with_shadow "0 10 30 0 #000000cc"
 
 let positioned_card send ~font_size ~find ~marked ~origin:(left,top) focus id (x,y,width,height) =
-  overlay_child ~x:(float (x-left)) ~y:(float (y-top)) ~clamp_to_overlay:false
+  overlay_child ~x:(float x -. left) ~y:(float y -. top) ~clamp_to_overlay:false
     (column ~key:("tile-"^string_of_int id) ~width ~height
       [pane_view send ~font_size ~find ~marked id (id=focus)] |> clip_overflow)
 
-let column_view send ~font_size ~find ~marked ~landing focus col ((left,top,_,_) as bounds) =
+let column_view send ~font_size ~find ~marked ~landing focus col (((left,top,_,_) as bounds),dy) =
   let cards = List.filter_map (fun id ->
     let frame = Hashtbl.find pane_rects id in
     if landing=Some id || not (intersects bounds frame) then None else
-    Some (positioned_card send ~font_size ~find ~marked ~origin:(left,top) focus id frame)) col.rows in
+    Some (positioned_card send ~font_size ~find ~marked ~origin:(float left,float top +. subpixel dy)
+      focus id frame)) col.rows in
   overlay ~grow:1. (column ~grow:1. [] :: cards) |> clip_overflow
 
 (* The split tree lays out recursively using the same divider and ratio
    rounding as the hit-test/PTY rectangles. *)
 let rec node_view send ~font_size ~find ~marked ~landing ~col_scroll ~w ~h focus_id node =
   match col_scroll,!projected_column with
-  | Some col,Some (bounds,_) when node==col.branch ->
-    column_view send ~font_size ~find ~marked ~landing focus_id col bounds
+  | Some col,Some projection when node==col.branch ->
+    column_view send ~font_size ~find ~marked ~landing focus_id col projection
   | _ -> match node with
   | Empty -> column ~grow:1. []
   | Leaf id when landing=Some id -> column ~grow:1. []
@@ -3093,19 +3124,50 @@ let surface_view m send ~marked s =
 let positioned_tiles m send t marked =
   let cards = ref [] and w,h = !(m.dimensions) in
   let bounds = 0,strip_height,w,max 0 (h-strip_height) in
+  let dx = Option.value ~default:0. !projected_offset in
   let card id = match Hashtbl.find_opt pane_rects id with
     | Some frame when Some id<>t.landing && intersects bounds frame && not (Hashtbl.mem column_hit_rects id) ->
       cards := positioned_card send ~font_size:m.font_size ~find:m.find ~marked
-        ~origin:(0,strip_height) t.focus id frame :: !cards
+        ~origin:(subpixel dx,float strip_height) t.focus id frame :: !cards
     | _ -> () in
   iter_panes card t.root; List.iter (fun (id,_) -> card id) t.exiting;
   (match t.column_scroll,!projected_column with
-   | Some col,Some (((x,y,width,height) as clip),_) ->
-     let rows = column_view send ~font_size:m.font_size ~find:m.find ~marked ~landing:t.landing t.focus col clip in
+   | Some col,Some (((x,y,width,height),_) as projection) ->
+     let rows = column_view send ~font_size:m.font_size ~find:m.find ~marked ~landing:t.landing t.focus col projection in
      cards := overlay_child ~x:(float x) ~y:(float (y-strip_height)) ~clamp_to_overlay:false
        (column ~width ~height [rows]) :: !cards
    | _ -> ());
   overlay ~grow:1. (column ~grow:1. [] :: List.rev !cards) |> clip_overflow
+
+(* A painted position indicator, not a scrollbar widget: the window router
+   continues to hit the underlying pane. Coordinates are local to content,
+   including when the scrolling column is nested inside another split. *)
+let viewport_indicator m t =
+  let thumb ~vertical (x,y,w,h) extent offset =
+    let view, cross = if vertical then h,w else w,h in
+    let inset = 2 and thickness = 4 in
+    let track = view - 2*inset in
+    if extent <= view || track <= 0 || cross < thickness + inset then [] else
+    let length = min track (max 12 (rounded (float track *. float view /. float extent))) in
+    let progress = Float.max 0. (Float.min 1. (offset /. float (extent-view))) in
+    let along = float inset +. progress *. float (track-length) in
+    let across = float (cross-inset-thickness) in
+    let dx,dy,width,height,name = if vertical
+      then across,along,thickness,length,"column-scroll-indicator"
+      else along,across,length,thickness,"strip-scroll-indicator" in
+    [overlay_child ~x:(float x +. dx) ~y:(float (y-strip_height) +. dy)
+       (row ~accessibility_identifier:name ~width ~height ~corner_radius:2
+         ~background:(tone "#bbc0d5aa" "#50566baa") [])] in
+  if t.zoomed_pane<>0 then [] else
+  match t.layout,t.column_scroll,!projected_column with
+  | Scroll,_,_ ->
+    let w,h = !(m.dimensions) in
+    let axis = horizontal_axis m (List.length (columns_of t.root)) in
+    thumb ~vertical:false (0,strip_height,w,h-strip_height) (axis.count*axis.item) t.motion.offset.cur
+  | Tile,Some col,Some (clip,offset) ->
+    let axis = vertical_axis m col in
+    thumb ~vertical:true clip (axis.count*axis.item) offset
+  | _ -> []
 
 let view _ctx model_s send : t =
   column ~grow:1.
@@ -3132,14 +3194,14 @@ let view _ctx model_s send : t =
              "linear-gradient(165deg, #e9ecf7, #d8dce7)")
              [ strip_view m send;
                overlay ~grow:1.
-                 (content :: List.map (surface_view m send ~marked) surfaces @ overlays) ] in
+                 (content :: viewport_indicator m t @ List.map (surface_view m send ~marked) surfaces @ overlays) ] in
            let find = Option.bind m.find (fun f -> Option.map (find_view send f) (find_box f)) in
            overlay ~grow:1. (base :: Option.to_list find @ Option.to_list (Option.map context_view m.menu)))
         model_s ]
 
 let update model action =
   activate model;
-  let previous_offset = Option.value ~default:0 !projected_offset in
+  let previous_offset = rounded (Option.value ~default:0. !projected_offset) in
   let m = update_inner model action in
   if m.tabs != model.tabs || m.active <> model.active then layout_dirty := true;
   let old = active_tab model and t = active_tab m in
@@ -3154,7 +3216,7 @@ let update model action =
         (* Undo may reactivate a different tab. Its geometry, not the tab
            that issued Undo, supplies the insertion's starting frame. *)
         activate {model with active=i};
-        Some (old,Option.value ~default:0 !projected_offset)
+        Some (old,rounded (Option.value ~default:0. !projected_offset))
       end else None) model.tabs in
   Option.iter (fun (old,previous_offset) ->
     let source = Hashtbl.create (Hashtbl.length pane_rects) in

@@ -67,9 +67,8 @@ In scrolling mode a tab's panes form **columns** ordered left to right:
   moving a pane up/down reorders within its stack. Same modifier keys as the
   tiled mode's move commands.
 - The strip extends beyond the right edge of the window without shrinking
-  panes. There is no horizontal scrollbar widget; position is conveyed by
-  geometry alone and by the layout indicator. (A minimap or edge indicator
-  is explicitly out of scope for v1.)
+  panes. Its position is shown by a thin, non-interactive indicator at
+  the bottom when the strip overflows.
 
 ### Viewport and navigation
 
@@ -167,7 +166,7 @@ of being compressed, scrollable as a vertical strip of panes.
   the viewport where it is.
 - Column-scroll state is per column, per tab, session-persisted.
 
-- Out of scope (v1): minimap/edge indicators, per-column resize,
+- Out of scope (v1): minimaps, per-column resize,
   drag-to-reorder with the mouse, rubber-banding beyond strip ends
   (spring snap only), multiple simultaneous column-scroll columns in
   one tab.
@@ -200,6 +199,6 @@ Implementation clarifications:
 - **Full niri semantics** (infinite vertical stacks as first-class,
   workspace-wide strip across tabs): rejected — tabs already scope pane
   sets in a terminal; per-tab strips match user expectations.
-- **Horizontal scrollbar widget**: rejected for v1; terminals are
-  keyboard-first, and the geometry itself communicates position. Revisit
-  after user feedback.
+- **Draggable scrollbar widget**: the strip and column have passive edge
+  indicators in response to user feedback. The underlying panes retain
+  pointer input; keyboard navigation does not require a scrollbar.

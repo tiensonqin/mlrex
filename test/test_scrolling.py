@@ -50,6 +50,7 @@ def mode_tabs(home):
         "type:test \"$before\" = \"$$\" && touch same-shell", "enter", "wait"])
     assert [layout(v)[0] for v in (a, b, c, d, e)] == [
         "scrolling", "tiled", "scrolling", "tiled", "scrolling"]
+    assert "rect strip-scroll-indicator " not in a  # one column fits
     assert layout(a)[3] == math.ceil(80 * 0.6023 * 13) + 28 and (home / "same-shell").exists()
     saved = state(home)["windows"][0]["tabs"]
     assert [t["layout_mode"] for t in saved] == ["scrolling", "tiled"]
@@ -101,8 +102,8 @@ def viewport_and_routing(home):
         "press:35:95", "up:35:95", "inspect", "right:335:95", "inspect", "escape",
         *palette("Focus Rightmost Column"), "inspect",
         *palette("Focus Leftmost Column"), "inspect",
-        # Start [90,810); wheel 48 points/notch, then snap 234 -> 300.
-        "move:35:98", "wheel:3:0", "idle", "idle", "inspect"])
+        # Start [90,810); 14.4 SDL units = 144 Cocoa points, then snap 234 -> 300.
+        "move:35:98", "wheel:14.4:0", "idle", "idle", "inspect"])
     for v, focus, px in [(a, 4, 480), (b, 3, 480), (c, 2, 300), (d, 1, 0),
                          (e, 1, 300), (f, 2, 300), (g, 3, 300),
                          (h, 4, 480), (i, 2, 90), (j, 2, 300)]:
@@ -175,12 +176,15 @@ def headers_and_overlays(home):
 def motion(home):
     configure(home, width=200)
     settle = ["idle"] * 24
-    a, b, c, d, e, f, g, h, i, j, k = drive(home, [
+    a, b, c, d, e, f, g, h, i, first, second, held, snapping, interrupted, again, end, clicked = drive(home, [
         "split", *settle, "focus:left", "split", "inspect", "inspect", *settle, "inspect",
         "closepane", "inspect", "inspect", *settle, "inspect", "undo", *settle,
         "layout", "inspect", "inspect", *settle, "inspect",
-        "layout", *settle, "split", *settle, "focus:right", *settle, "move:60:92", "wheel:-0.5:0", "inspect",
-        *settle, "inspect"], step=2)
+        "layout", *settle, "split", *settle, "focus:right", *settle, "move:60:92",
+        "wheel:-4.125:0", "inspect", "idle", "idle", "idle", "wheel:0.2:0", "inspect",
+        "idle", "idle", "idle", "wheel:0:0.25", "idle", "idle", "idle", "inspect",
+        "idle", "idle", "idle", "inspect", "wheel:-0.125:0", "inspect", "idle", "inspect", *settle, "inspect",
+        "right:300:416", "inspect"], step=2)
     sibling = lambda v: rect(v, "pane-2-grid")[0]
     width = lambda v, pane: rect(v, f"pane-{pane}-grid")[2]
     assert 214 < sibling(a) < sibling(b) < sibling(c) == 414
@@ -188,9 +192,17 @@ def motion(home):
     assert sibling(c) > sibling(d) > sibling(e) > sibling(f) == 214
     assert width(c, 3) > width(d, 3) > width(e, 3) and "rect pane-3-grid " not in f
     assert 172 < width(g, 1) < width(h, 1) < width(i, 1)
-    # Four columns occupy 800px. Focus the fourth to put the viewport at its
-    # 80px endpoint before testing live panning (see initial strip order).
-    assert layout(j)[1] == layout(j)[2] == 56 and layout(k)[1] == layout(k)[2] == 0
+    # The 720-point viewport starts at its trailing limit, 80. A sub-notch
+    # reversal 167ms into the gesture renews the full 200ms quiet interval.
+    for view, pos in [(first, 38.75), (second, 40.75), (held, 40.75), (end, 80)]:
+        assert layout(view)[1:3] == (pos, pos), view
+        x, y, w, h = rect(view, "strip-scroll-indicator")
+        assert (y, w, h) == (414, 644, 4) and abs(x - (2 + pos / 80 * 72)) <= .51
+    assert 40.75 < layout(snapping)[1] < layout(snapping)[2] == 80
+    stopped, target = layout(interrupted)[1:3]
+    assert 40.75 < stopped == target < 80 and layout(again)[1:3] == (stopped, stopped)
+    assert rect(second, "pane-2-grid")[0] == rect(first, "pane-2-grid")[0] - 2
+    assert "menu=true" in clicked  # the thumb didn't swallow the right-click
 
 
 if __name__ == "__main__":

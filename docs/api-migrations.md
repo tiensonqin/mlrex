@@ -1,5 +1,42 @@
 # Terminal and pane input changes
 
+## Direct wheel panning and viewport indicators (macOS)
+
+Horizontal strip and tiled-column pans now move one logical point per
+precise AppKit scroll point. Previously mlrex applied 48 points per SDL
+wheel unit; on a trackpad that amplified motion by **4.8×**. SDL 3.4's
+[Cocoa wheel decoder](https://github.com/libsdl-org/SDL/blob/release-3.4.20/src/video/cocoa/SDL_cocoamouse.m#L617-L648)
+emits `(-scrollingDeltaX, scrollingDeltaY) × 0.1` for precise input. mlrex
+reads the floating-point fields, not the accumulated integer ticks, and
+adds `(10 × SDL.x, -10 × SDL.y)` to the appropriate viewport offset.
+This respects the system scroll direction without a second inversion.
+SDL doesn't expose the precision flag or the gesture phase in its wheel
+event. A coarse wheel therefore pans 10 points per SDL unit too; we
+don't guess the input device from whether a delta happens to be integral.
+Use SDL 3.4 or newer for this mapping: the older 3.2 Cocoa backend uses
+AppKit's legacy `deltaX/Y` rather than `scrollingDeltaX/Y`.
+
+Each pan packet interrupts the viewport spring. **200 ms** after the last
+pan packet, the viewport springs to the nearest reachable boundary,
+including the trailing limit when it lies between two item origins.
+The app doesn't generate its own momentum. The bottom edge of an
+overflowing strip (or right edge of a scrolling column) now has a
+4-point proportional position indicator. It stays visible while there
+is overflow and doesn't capture clicks or wheel events.
+
+No configuration or session upgrade is needed. Terminal history and mouse
+reports still use **three rows per SDL unit**; Shift-wheel, hover, zoom,
+float and palette routing are unchanged. `MLREX_SCRIPT` wheel arguments
+remain SDL units: for a 24-point strip pan, replace `wheel:0.5:0` with
+`wheel:2.4:0`; a terminal-history `wheel:1` needs no change.
+
+For alternate window drivers, pass `~now` (monotonic seconds) to
+`Terminal_app.win_wheel ~now dx dy mods`; the deltas at that boundary are
+SDL units. If dispatching `Pan_strip`/`Pan_column` directly, pass a sample
+in **logical points**, e.g. `Pan_strip {delta=24.; time=now}`. Service
+`Terminal_app.service_pan_deadlines model ~now` before checking for
+animation; its return is the next absolute wake time, or infinity.
+
 ## Vertical scrolling in a tiled column
 
 In a tiled tab, **Toggle Column Scroll** (⌃⇧S) changes only the focused
@@ -16,9 +53,8 @@ horizontal layout suspends this presentation without discarding it.
   puts two and a bit rows in a 500-point content area. See [config.md](config.md).
 * ⌃⌘↑/↓ focuses adjacent rows. Only the hidden edge of the new row is
   scrolled into view. Leaving the column does not pick a new scroll target.
-  Wheel-down over the column pans toward later rows (48 points per SDL
-  notch); after 120 ms without input it springs to a row boundary, clamped
-  at the ends. Neither wheel panning nor snapping moves keyboard focus.
+  Wheel-down over the column pans toward later rows, then settles as
+  described above. Neither wheel panning nor snapping moves keyboard focus.
 * Shift-wheel over a text grid always uses terminal scrollback. Plain wheel
   over a row's grid uses the usual terminal scrollback/mouse-report routing
   if the viewport is at rest, the pane has history, and the whole row is
@@ -69,9 +105,9 @@ of the new arrangement uses balanced columns and stacks.
   the nearest slice that fits. **Focus Leftmost Column / Focus Rightmost
   Column** select the corresponding *visible* column (including a sliver)
   and center it as far as the strip ends permit.
-* Horizontal wheel/trackpad motion over the strip pans it live (48 logical
-  points per SDL notch). After 120 ms without horizontal input the viewport
-  springs to the nearest column boundary, clamped at either end. Vertical
+* Horizontal wheel/trackpad motion over the strip pans it live. After
+  200 ms without horizontal input the viewport springs to the nearest
+  reachable column boundary or trailing limit. Vertical
   deltas retain the hovered terminal's scrollback/mouse-report behavior.
   Floats remain above the strip and keep both axes of terminal input.
   A zoomed tile fills the window; unzoom to pan the strip.

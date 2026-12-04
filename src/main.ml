@@ -88,7 +88,9 @@ let input_of_event e =
   | Mouse_button_up button ->
     Some (Button_up (button.x, button.y, Input.button_of_sdl button.button,
                      mods_of_keymod (Sdl.get_mod_state ())))
-  | Mouse_wheel (x, y) -> Some (Wheel_mods (x, y, mods_of_keymod (Sdl.get_mod_state ())))
+  | Mouse_wheel (x, y) ->
+    (if !raw_log then Printf.eprintf "RAW wheel SDL %.6g %.6g\n%!" x y);
+    Some (Wheel_mods (x, y, mods_of_keymod (Sdl.get_mod_state ())))
   | Drop_file file -> Some (Drop_file file)
   | Drop_text text -> Some (Drop_text text)
   | _ -> None
@@ -1063,7 +1065,8 @@ let handle_input ?(timestamp_ns=Int64.max_int) (s : surf) input =
   | Input.Move (x, y) ->
     let mods = terminal_mods (mods_of_keymod (Sdl.get_mod_state ())) in
     List.iter send (Terminal_app.win_mouse_move x y ~mods)
-  | Input.Wheel_mods (dx, dy, mods) -> List.iter send (Terminal_app.win_wheel dx dy (terminal_mods mods))
+  | Input.Wheel_mods (dx, dy, mods) ->
+    List.iter send (Terminal_app.win_wheel ~now:(surface_time_s s) dx dy (terminal_mods mods))
   | (Input.Text_editing _ | Input.Text_input _) when timestamp_ns <= s.driver.ime_cancelled_through -> ()
   | Input.Text_editing (text, _, _) ->
     if text <> "" then s.driver.suppress_text <- false;
@@ -1122,6 +1125,16 @@ let script_input (s : surf) action =
   let input = handle_input s in
   let text_event kind =
     handle_sdl_event Sdl.Event.(of_event (make ~window_id:s.Multi.id ~timestamp_ns:(Sdl.get_ticks_ns ()) kind)) in
+  (* Exercise SDL's actual float fields, event queue and LUI decoder, not
+     just an OCaml Wheel_mods constructed downstream of that boundary. *)
+  let push_wheel x y =
+    let module E = Sdl3.Sdl.Event in
+    let module W = Sdl3.T.MouseWheelEvent in
+    let e = E.create ~typ:Sdl3.Sdl.event_mouse_wheel () in
+    let w = E.get e E.wheel in
+    W.set w W.window_id s.Multi.id;
+    W.set w W.x (float_of_string x); W.set w W.y (float_of_string y);
+    sdl_ok (E.push e) in
   let mods = Input.mods_none in
   match String.split_on_char ':' action with
   | ["wait"] -> if !headless then Unix.sleepf 0.05
@@ -1209,9 +1222,9 @@ let script_input (s : surf) action =
   | ["rename"] -> send Terminal_app.Rename_tab
   | "editing" :: text -> text_event (Text_editing (String.concat ":" text, 0, 0))
   | "type" :: text -> text_event (Text_input (String.concat ":" text))
-  | ["wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, mods))
+  | ["wheel"; dy] -> push_wheel "0" dy
   | ["shift-wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, {mods with shift=true}))
-  | ["wheel"; dx; dy] -> input (Input.Wheel_mods (float_of_string dx, float_of_string dy, mods))
+  | ["wheel"; dx; dy] -> push_wheel dx dy
   | [kind; xs; ys] ->
     (match float_of_string_opt xs, float_of_string_opt ys with
      | Some x, Some y ->
@@ -1482,6 +1495,8 @@ let () =
     (* Wake for input or the next frame or UI timer, not a periodic poll. *)
     let wait_ms = ref Float.infinity in
     Multi.iter windows (fun s ->
+        let pan_deadline = Terminal_app.service_pan_deadlines (Lui_app.model s.driver.app)
+          ~now:(surface_time_s s) in
         (match tick s ~t0 with
          | Frame.Wait_ms ms -> wait_ms := Float.min !wait_ms ms
          | Frame.Present when Frame.dirty s.driver.sched || s.driver.spring_time <> None ||
@@ -1489,6 +1504,7 @@ let () =
                               Ui.want_frame s.ui s.host ->
            wait_ms := 0.  (* arm the next display callback immediately *)
          | Frame.Present | Frame.Idle -> ());
+        wait_ms := Float.min !wait_ms (1000. *. Float.max 0. (pan_deadline -. surface_time_s s));
         let now_ms = perf_s () *. 1000. in
         wait_ms :=
           Float.min !wait_ms

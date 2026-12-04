@@ -87,3 +87,21 @@ verify `frame_clock: … target_hz=120.00` **and** check changed compositor
 intervals around 8.33 ms. The synthetic test samples the same spring on 60
 and 120 Hz clocks (29 / 58 steps to settle here); it checks equal positions
 and velocities at equal times, not render throughput.
+
+### Wheel input is not a frame clock
+
+Layout pans update the logical offset on receipt of each packet; only the
+paint waits for a display slot. While the finger drives the viewport there
+is no viewport spring to step. The 200 ms release deadline shares the SDL
+wait with other UI deadlines; a stationary offset does not request a
+continuous stream of paints during that interval.
+
+To check units on this VM, a private Cocoa SDL 3.4.20 window received an
+AppKit `NSEvent` created with `CGEventCreateScrollWheelEvent` in pixel
+units. `hasPreciseScrollingDeltas` was true. `scrollingDeltaX/Y = (-3, 1)`
+became SDL `wheel.x/y = (0.3, 0.1)`; `(-95, 8)` became `(9.5, 0.8)`.
+The app-side regressions (`test/test_scrolling.py`, `test/test_colscroll.py`)
+push floating-point wheel events through the real SDL queue and inspect
+the viewport before and after release. These are unit and routing checks,
+not physical trackpad latency measurements. On hardware, `MLREX_RAWLOG=1`
+logs the incoming SDL wheel units.

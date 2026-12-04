@@ -31,7 +31,7 @@ def toggle_auto(home):
         "focus:up", "inspect", "focus:left", "inspect", "focus:right",
         *palette("Toggle Column Scroll"), "inspect"])
     for v in [old, off]:
-        assert "column_scroll " not in v and layout(v)[0] == "tiled"
+        assert "column_scroll " not in v and "rect column-scroll-indicator " not in v and layout(v)[0] == "tiled"
     for pane in range(1, 5):
         assert rect(old, f"pane-{pane}-grid") == rect(off, f"pane-{pane}-grid")
     for v, pane, offset in [(on, 4, 772), (up, 3, 386), (left, 1, 386)]:
@@ -83,7 +83,7 @@ def wheels_and_history(home):
         "move:520:130", "wheel:4", "inspect", "focus:down", "inspect",
         # Row 3 with history is now partially clipped. Shift explicitly
         # selects its scrollback; a normal wheel at the same pixel pans.
-        "shift-wheel:2", "inspect", "wheel:2", "idle", "inspect",
+        "shift-wheel:2", "inspect", "wheel:9.6", "idle", "inspect",
         "press:520:130", "up:520:130", "inspect"])
     for v, pane, offset in [(a, 3, 220), (b, 3, 220), (c, 4, 274), (d, 4, 274),
                             (e, 4, 220), (f, 3, 220)]:
@@ -94,16 +94,21 @@ def wheels_and_history(home):
 
 def spring(home):
     settle = ["idle"] * 24
-    a, b, c, d, e = drive(home, [
+    a, b, c, d, e, held, snapping, end, clicked = drive(home, [
         "splitdown", *settle, "ctrl-shift-s", "inspect", "inspect", *settle, "inspect",
-        # Fractional notches move the content live, then spring to the
-        # boundary without changing focus or resizing the PTY.
-        "move:190:130", "wheel:4.5", "inspect", *settle, "inspect"], step=2)
+        # 216.25 Cocoa points, then another quarter point, before release.
+        "move:190:130", "wheel:21.625", "inspect", "idle", "idle", "idle",
+        "wheel:0.025", "inspect", "idle", "idle", "idle", "inspect",
+        "idle", "idle", "inspect", *settle, "inspect", "press:716:90", "inspect"], step=2)
     assert 0 < column(a)[1] < column(b)[1] < column(c)[1] == 386
     assert column(a)[2] == column(b)[2] == 386
-    check(d, "1:2", 2, 170)
-    check(e, "1:2", 2, 0)
-    assert re.search(r"^screen .* rows=21 ", e, re.M)
+    for view, pos in [(d, 169.75), (e, 169.5), (held, 169.5), (end, 0)]:
+        check(view, "1:2", 2, pos)
+        x, y, w, h = rect(view, "column-scroll-indicator")
+        assert (x, w, h) == (714, 4, 191) and abs(y - (36 + pos / 386 * 191)) <= .51
+        assert re.search(r"^screen .* rows=21 ", view, re.M)
+    assert 0 == column(snapping)[2] < column(snapping)[1] < 169.5
+    check(clicked, "1:2", 1, 0)
 
 
 def restore_and_horizontal(home):
@@ -126,6 +131,7 @@ def restore_and_horizontal(home):
     check(t1, "2:3:4", 1, 54, height=220)
     assert column(t2)[1:] == (54, 54, 220, 386)
     check(switched, "1", 1, 0, height=220)
+    assert "rect column-scroll-indicator " not in switched  # enabled, but this row fits
     assert "rect pane-4-grid " in switched
     after = state(home)["windows"][0]["tabs"]
     assert before[0]["tree"]["second"]["first"]["first"]["session_id"] == \
