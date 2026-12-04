@@ -1128,11 +1128,11 @@ let sel_text rt =
   | None -> ""
   | Some (sx, sy, ex, ey) -> Mlterm.screen_text rt.term sx sy ex ey
 
-let pane_at x y =
+let pane_below surface x y =
   let hit rects ~skip x y =
     Hashtbl.fold (fun id frame result ->
       if not (skip id) && contains frame x y then Some id else result) rects None in
-  match surface_at x y with
+  match surface with
   | Some {kind=Capsule;_} -> None
   | Some s -> Some s.id
   | None ->
@@ -1146,6 +1146,8 @@ let pane_at x y =
     match !projected_offset with
     | None -> hit pane_rects ~skip x y
     | Some dx -> hit strip_hit_rects ~skip (x+.dx) y
+
+let pane_at x y = pane_below (surface_at x y) x y
 
 let toggle_zoom m =
   let t = active_tab m in
@@ -1943,8 +1945,7 @@ let use_presented_panels lookup =
       if s.kind<>Capsule then Hashtbl.replace pane_rects s.id frame;
       {s with frame}) !panel_surfaces
 
-let divider_at x y =
-  if surface_at x y <> None then None else
+let tiled_divider_at x y =
   let xi, yi = int_of_float x, int_of_float y in
   List.find_opt (fun d ->
     xi >= d.div_x && xi < d.div_x + d.div_w && yi >= d.div_y && yi < d.div_y + d.div_h) !divider_lanes
@@ -2685,9 +2686,9 @@ let win_mouse_down x y ~clicks ~button ~mods =
        let i = match pill_at (current_strip ()) x y with Some p -> p.index | None -> m.active in
        [menu_at (Tab_menu (List.nth m.tabs i).tab_id) x y]
      | _ -> [])
-  else match surface_at x y with
+  else let surface = surface_at x y in match surface with
   | Some {id;kind=Capsule;_} -> if button=1 then [Restore_pane id] else []
-  | _ -> (match divider_at x y with
+  | _ -> (match (if surface = None then tiled_divider_at x y else None) with
     | Some d when button = 1 && d.div_anim.closing_pane = 0 ->
       if clicks = 2 then begin
         d.div_anim.target <- 0.5; d.div_anim.vel <- 0.; layout_dirty := true; [Pumped 1]
@@ -2732,15 +2733,20 @@ let win_mouse_move x y ~mods =
   | None when !win_drag = Wd_none && !sel_active_pane < 0 && find_hit x y <> None ->
     set_cursor (if Option.join (find_hit x y) = None then "ibeam" else "hand"); []
   | None ->
+  (* Share hits only within this event. Across events a panel spring, resize,
+     tab switch or scroll may have changed the geometry under the pointer. *)
+  let strip = lazy (current_strip ()) in
+  let strip_hit = if y < strip_h then strip_hover (Lazy.force strip) x y else -1, `None in
   let strip_changed = (old_y < strip_h || y < strip_h) &&
-    (let strip = current_strip () in
-     strip_hover strip old_x old_y <> strip_hover strip x y) in
-  let capsule = match surface_at x y with Some {id;kind=Capsule;_} -> id | _ -> -1 in
-  let pid, control = match pane_at x y with
+    strip_hover (Lazy.force strip) old_x old_y <> strip_hit in
+  let surface = surface_at x y in
+  let capsule = match surface with Some {id;kind=Capsule;_} -> id | _ -> -1 in
+  let pane = pane_below surface x y in
+  let pid, control = match pane with
     | Some pid -> (match header_at pid x y with Some i -> pid, i | None -> -1, -1)
     | None -> -1, -1 in
   let lane = match !win_drag with Wd_divider (d, _) -> Some d
-    | Wd_none when !sel_active_pane < 0 -> divider_at x y | _ -> None in
+    | Wd_none when !sel_active_pane < 0 && surface = None -> tiled_divider_at x y | _ -> None in
   let anim = Option.map (fun d -> d.div_anim) lane in
   let lane_changed = match anim, !hover_lane with
     | Some a, Some b -> a != b | None, None -> false | _ -> true in
@@ -2749,10 +2755,10 @@ let win_mouse_move x y ~mods =
   hover_capsule := capsule; hover_header := pid; hover_control := control; hover_lane := anim;
   let shape = match lane with
     | Some d -> if d.div_horiz then "resize-x" else "resize-y"
-    | None when control >= 0 || capsule >= 0 || (y<strip_h && over_layout (current_strip ()) x) -> "hand"
+    | None when control >= 0 || capsule >= 0 || snd strip_hit <> `None -> "hand"
     | None when y < strip_h || pid >= 0 -> "arrow"
     | None ->
-      (match pane_at x y with
+      (match pane with
        | Some id ->
          (match Hashtbl.find_opt registry id with
           | Some rt when link_at id rt x y mods <> "" && not (reporting rt mods) -> "hand"
@@ -2779,7 +2785,7 @@ let win_mouse_move x y ~mods =
      let j = List.fold_left (fun j p ->
        if p.index > i && pos >= center p then max j p.index
        else if p.index < i && pos <= center p then min j p.index else j)
-       i (current_strip ()).pills in
+       i (Lazy.force strip).pills in
      if i <> j then begin
        win_drag := Wd_tab (j, offset);
        acts := [Move_tab (j - i)]
@@ -2792,15 +2798,21 @@ let win_mouse_move x y ~mods =
      if !sel_active_pane >= 0 then begin
        if sel_drag_window x y then acts := [ Pumped 1 ]
      end else
-       acts := with_pane x y (fun pid rt ->
-         if cell_at_pixel pid rt x y <> None && reporting rt mods then report_mouse pid rt x y mods 2 0;
-         []));
+       Option.iter (fun pid -> Option.iter (fun rt ->
+         if reporting rt mods && cell_at_pixel pid rt x y <> None then
+           report_mouse pid rt x y mods 2 0) (Hashtbl.find_opt registry pid)) pane);
   let acts = if hover_dirty then Pumped 1 :: !acts else !acts in
   acts
 
 let win_mouse_up x y ~button ~mods =
+  (* Button packets carry their own position. Finish a local direct
+     manipulation there even if no separate motion packet preceded it.
+     A tracking terminal gets the real release, not an invented motion. *)
+  let finish = button = 1 && (x,y) <> !mouse_xy &&
+    (match !win_drag with Wd_tab _ | Wd_divider _ -> true
+     | Wd_none -> !sel_active_pane >= 0 | _ -> false) in
+  let acts = ref (if finish then win_mouse_move x y ~mods else []) in
   mouse_xy := x, y;
-  let acts = ref [] in
   (match !win_drag with
    | Wd_float (pid,dx,dy) when button=1 ->
      win_drag := Wd_none;

@@ -83,6 +83,13 @@ def test(shell, log):
     assert data.count(b"\x1b[<64;3;2M") == 3 and data.endswith(b"\x1b[<2;2;2M\x1b[<2;2;2m"), data
     assert "menu=false" in panels(out)[0], out
 
+    # An up packet may carry a newer coordinate than the last motion.
+    # Finish a local drag there, but never manufacture motion for a PTY.
+    out, data = run(["type:L", "wait", "press:16:73", "up:60:73", "inspect",
+                     "type:M", "wait", "press:25:90", "up:35:90"], shell, log)
+    assert 'selection="line19"' in panels(out)[0], out
+    assert data.endswith(b"\x1b[<0;2;2M\x1b[<0;3;2m"), data
+
     # Headless copy/paste uses an isolated clipboard; exercise the actual
     # Cmd-V and context-menu action paths without reading the user's clipboard.
     out, data = run(["type:L", "wait", "press:16:73", "move:60:73", "up:60:73",
@@ -96,6 +103,11 @@ def test(shell, log):
     assert 'link request "https://example.org"' in out, out
     assert len(p) == 3 and all(f"cursor={cursor}" in block for block, cursor in
                                zip(p, ["hand", "ibeam", "arrow"])), p
+    out, _ = run(["move:130:17", "inspect", "move:150:17", "inspect",
+                  "split", "wait", "press:319:180", "up:426:180", "inspect"], shell, log)
+    close, plus, released = panels(out)
+    assert "cursor=hand" in close and "cursor=hand" in plus
+    assert "rect pane-2-grid 442.0 70.0" in released, released
 
     out, _ = run(["rename", "type:a title wider than two hundred pixels", "enter",
                   "newtab", "newtab", "press:310:17", "move:80:17", "up:80:17", "inspect",

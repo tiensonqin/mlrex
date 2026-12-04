@@ -1,0 +1,26 @@
+--- a/src/main.ml
++++ b/src/main.ml
+@@ -29,0 +30 @@
++let mouse_stats = Sys.getenv_opt "MLREX_MOUSE_STATS" = Some "1"
+@@ -523,0 +525 @@
++     let mouse_slot = if mouse_stats then Sdl.get_ticks_ns () else 0L in
+@@ -576,0 +579,2 @@
++     if mouse_stats then log "mouse_frame: win=%d frame=%d start=%Ld submitted=%Ld"
++       d.idx d.frame mouse_slot (Sdl.get_ticks_ns ());
+@@ -931,0 +936,2 @@
++  if mouse_stats then log "mouse_window: win=%d id=%d ticks=%Ld monotonic=%.9f"
++    idx id (Sdl.get_ticks_ns ()) (perf_s ());
+@@ -1116 +1122,12 @@
+-     | Some s, Some input -> handle_input ~timestamp_ns:(Sdl.Event.value e).timestamp_ns s input
++     | Some s, Some input ->
++       let stamp = (Sdl.Event.value e).timestamp_ns in
++       (match input with
++        | (Input.Move (x,y) | Button_down (x,y,_,_,_) | Button_up (x,y,_,_)) when mouse_stats ->
++          let start = Sdl.get_ticks_ns () in
++          let model = Lui_app.model s.driver.app in
++          handle_input ~timestamp_ns:stamp s input;
++          let stop = Sdl.get_ticks_ns () in
++          let kind = match input with Move _ -> "move" | Button_down _ -> "down" | _ -> "up" in
++          log "mouse_event: win=%d kind=%s x=%.1f y=%.1f event=%Ld start=%Ld end=%Ld changed=%b"
++            s.driver.idx kind x y stamp start stop (model != Lui_app.model s.driver.app)
++        | _ -> handle_input ~timestamp_ns:stamp s input)

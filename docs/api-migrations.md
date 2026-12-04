@@ -1,5 +1,27 @@
 # Terminal and pane input changes
 
+## Pointer feedback and drag release
+
+No configuration, session or terminal protocol migration is required.
+Hover and local drag changes can submit immediately on an idle Metal
+surface. During a burst, terminal grid reflow from divider motion and
+visual invalidations are published for the next admitted frame rather
+than once per motion packet. Do not assume a PTY resize or a paint for
+every intermediate pixel. SDL button and terminal mouse-report events
+remain ordered; tracking applications do not receive invented motion.
+
+The last button-up coordinate now completes a local divider, tab or
+selection drag even if it differs from the last motion. For example, in a
+640-point window with a balanced split, `press:319:180,up:426:180` now
+finishes at 426 without an intervening `move:426:180`. The existing
+`press,move,up` sequence still works. Tab close and add targets show the
+hand cursor on hover; tab bodies still show the arrow. System cursor
+selection is immediate and does not require a redraw.
+
+`MLREX_MOUSE_STATS=1` opts into timestamp and pointer-coordinate logging
+(off by default). See [mouse latency](mouse-latency.md) for units,
+endpoints and the native benchmark.
+
 ## Direct wheel panning and viewport indicators (macOS)
 
 Horizontal strip and tiled-column pans now move one logical point per

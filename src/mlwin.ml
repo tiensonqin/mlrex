@@ -3,9 +3,27 @@ external move_window : float -> float -> unit = "mlwin_move_window"
 external frame : unit -> float * float * float * float = "mlwin_frame"
 external mouse_screen : unit -> float * float = "mlwin_mouse_screen"
 external screen_max_fps : nativeint -> int = "mlwin_screen_max_fps"
-external set_cursor : string -> unit = "mlwin_set_cursor"
 external confirm_open_uri : string -> bool = "mlwin_confirm_open_uri"
 external invalidate_ime_coordinates : nativeint -> unit = "mlwin_invalidate_ime_coordinates"
+
+(* Going directly to NSCursor leaves SDL's current cursor unchanged: a
+   subsequent Cocoa cursor refresh can restore the arrow mid-hover. *)
+let cursors = Hashtbl.create 5
+let set_cursor shape =
+  let open Lui_sdl3 in
+  let cursor = match Hashtbl.find_opt cursors shape with
+    | Some c -> Some c
+    | None ->
+      let kind = System_cursor.(match shape with
+        | "resize-x" -> sizewe | "resize-y" -> sizens | "ibeam" -> ibeam | "hand" -> hand
+        | _ -> arrow) in
+      Result.to_option (create_system_cursor kind) |> Option.map (fun c ->
+        Hashtbl.add cursors shape c; c) in
+  Option.iter Lui_sdl3.set_cursor cursor
+
+let release_cursors () =
+  Hashtbl.iter (fun _ c -> Lui_sdl3.destroy_cursor c) cursors;
+  Hashtbl.clear cursors
 
 module Socket_wake = struct
   external create : unit -> Unix.file_descr = "mlwin_wake_queue"

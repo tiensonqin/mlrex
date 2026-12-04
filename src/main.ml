@@ -27,6 +27,7 @@ let sdl_ok = function
   | Error (`Msg m) -> failwith ("SDL: " ^ m)
 
 let frame_stats = Sys.getenv_opt "LUI_FRAME_STATS" = Some "1"
+let mouse_stats = Sys.getenv_opt "MLREX_MOUSE_STATS" = Some "1"
 
 let perf_s () =
   Int64.to_float (Sdl.get_performance_counter ())
@@ -139,6 +140,7 @@ type drv = {
   popups : Lui_blit.Popups.t;
   mutable metal : Lui_metal.t option;
   mutable display_link : bool;
+  mutable tick_requested : bool;
   renderer_cell : Lui_host.renderer ref;
   app : (Terminal_app.model, Terminal_app.action) Lui_app.reducer_app;
   a11y : Lui_a11y.t;
@@ -151,8 +153,10 @@ type drv = {
   presentations : (Presentation_meter.t * Presentation_meter.t) option;
   mutable published_model : Terminal_app.model;
   mutable content_dirty : bool;
+  mutable pointer_stamp : int64 option; (* latest visual pointer change awaiting paint *)
+  mutable last_pointer_paint_s : float;
   mutable spring_time : float option;  (* starts on activation, not at the last idle paint *)
-  mutable fallback_slot_ms : float option;
+  mutable last_slot_ms : float option;
   idx : int;                   (* registry/log index, 0-based *)
   sched : Frame.t;             (* frame scheduler: dirty → deadline → present *)
   asm : Assembly.t;            (* shared host assembly *)
@@ -272,6 +276,7 @@ let update_refresh (s : surf) =
   end
 
 let update_display_link d =
+  d.tick_requested <- false;
   Option.iter (fun metal ->
     let hz = max 1 (int_of_float (Float.round (Frame.refresh_hz d.sched))) in
     d.display_link <-
@@ -280,6 +285,11 @@ let update_display_link d =
   if not !headless then
     log "frame_clock: win=%d target_hz=%.2f display_link=%b"
       d.idx (Frame.refresh_hz d.sched) d.display_link
+
+let poll_metal_tick d metal =
+  let ready = Lui_metal.request_frame_tick metal in
+  d.tick_requested <- not ready;
+  ready
 
 (* A move or display event may change both backing scale and refresh. *)
 let refresh_scale (s : surf) =
@@ -505,8 +515,15 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
     else match d.metal with
       | _ when live_resize -> Frame.Present
       | Some metal when d.display_link && shown ->
+        (* The first pointer change on a quiet surface already has a full
+           refresh budget. Don't arm a dormant display callback and then wait
+           another refresh just to start drawing. During a gesture (recent
+           slots), or if a callback is outstanding, stay on the display link. *)
+        if d.pointer_stamp <> None && not d.tick_requested &&
+           Option.exists (fun last -> slot_ms -. last >= 2. *. period) d.last_slot_ms
+        then Frame.Present else
         (match Frame.poll_display_link d.sched ~now_ms:slot_ms
-                 ~ready:(fun () -> Lui_metal.request_frame_tick metal) with
+                 ~ready:(fun () -> poll_metal_tick d metal) with
          | Frame.Wait_ms ms -> Frame.Wait_ms (Float.min ms period)
          | decision -> decision)
       | _ -> Frame.poll d.sched ~now_ms:slot_ms ~vsync:(shown && swap_paced)
@@ -516,11 +533,12 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
       (* A missed slot is backpressure, not a completed frame. Keep it dirty
          and rearm only after consuming this slot, never queue a second scene. *)
       Frame.request_frame d.sched;
-      if d.display_link && shown then ignore (Lui_metal.request_frame_tick metal);
+      if d.display_link && shown then ignore (poll_metal_tick d metal);
       Frame.Wait_ms period
     | _ -> decision in
   (match decision with
    | Frame.Present ->
+     let mouse_slot = if mouse_stats then Sdl.get_ticks_ns () else 0L in
      let frame_s = surface_time_s s in
      profile_layout_ms := 0.;
      profile_encode_ms := 0.;
@@ -535,13 +553,15 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      List.iter (fun id -> ignore (Lui_app.send d.app (Terminal_app.Collapse_now id))) collapsed;
      d.spring_time <- (if Terminal_app.animating (Lui_app.model d.app) then Some frame_s else None);
      if d.spring_time <> None && d.display_link && shown then
-       Option.iter (fun metal -> ignore (Lui_metal.request_frame_tick metal)) d.metal;
+       Option.iter (fun metal -> ignore (poll_metal_tick d metal)) d.metal;
      (* Many socket packets can arrive between refreshes. Publish their
         final viewport together with the spring sample, exactly once.
         Collapse_now already publishes the final model. *)
      if collapsed = [] && (changed || d.content_dirty) then
        ignore (Lui_app.send d.app (Terminal_app.Pumped 1));
      d.content_dirty <- false;
+     if d.pointer_stamp <> None then d.last_pointer_paint_s <- frame_s;
+     d.pointer_stamp <- None;
      ignore (Lui_app.flush d.app);
      apply_actions s (Ui.store_changed s.ui store);
      (* Effects may dispatch a second batch. Apply it before painting. *)
@@ -574,6 +594,8 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      end;
      Ui.frame_done s.ui;
      d.frame <- d.frame + 1;
+     if mouse_stats then log "mouse_frame: win=%d frame=%d start=%Ld submitted=%Ld"
+       d.idx d.frame mouse_slot (Sdl.get_ticks_ns ());
      if !headless then Checksum.add_scene d.checksum (Lui_host.scene s.host);
      if !headless && not !(d.gl_live_cell) then
        log "win=%d frame=%d ops=%d" d.idx d.frame
@@ -592,12 +614,12 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
           !profile_layout_ms !profile_encode_ms 0.);
      (* For timer-paced backends use frame START slots, not paint completion
         plus a whole new period. Preserve phase across rounded SDL waits. *)
-     let slot = match d.fallback_slot_ms with
+     let slot = match d.last_slot_ms with
        | Some prev when shown && not (d.display_link || swap_paced || live_resize)
                         && slot_ms >= prev +. period && slot_ms -. prev <= period +. 1. ->
          prev +. period
        | _ -> slot_ms in
-     d.fallback_slot_ms <- (if shown then Some slot else None);
+     d.last_slot_ms <- (if shown then Some slot else None);
      Frame.presented d.sched ~now_ms:slot;
      (* These dispatches can dirty local signals without replacing the model.
         Apply them after acknowledging this frame, not before clearing dirty. *)
@@ -605,7 +627,7 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      if d.frame mod 60 = 0 then begin
        stats_report d.stats (!(d.renderer_cell)).Lui_host.name
      end
-   | Frame.Idle when shown && now_s -. !last_activity_s >= cursor_idle_s ->
+   | Frame.Idle when shown && now_s -. max !last_activity_s d.last_pointer_paint_s >= cursor_idle_s ->
      Option.iter Lui_metal.trim d.metal
    | Frame.Wait_ms _ | Frame.Idle -> ());
   decision
@@ -912,7 +934,8 @@ let open_window ~title ~idx (model : Terminal_app.model) =
         let meter = Presentation_meter.create ~now_ms:(perf_s () *. 1000.) in
         meter ~displayed_frames:(Lui_metal.presented_frames m), meter ~displayed_frames:0) metal;
       published_model = Lui_app.model app;
-      content_dirty = false; spring_time = None; fallback_slot_ms = None;
+      content_dirty = false; pointer_stamp = None; tick_requested = false; last_pointer_paint_s = neg_infinity;
+      spring_time = None; last_slot_ms = None;
       idx; sched = Frame.create (); asm; ime_area = None; ime_cancelled_through = -1L }
   in
   if not !headless then
@@ -929,6 +952,8 @@ let open_window ~title ~idx (model : Terminal_app.model) =
       ~w:width ~h:height
   in
   Multi.register windows s;
+  if mouse_stats then log "mouse_window: win=%d id=%d ticks=%Ld monotonic=%.9f"
+    idx id (Sdl.get_ticks_ns ()) (perf_s ());
   surf_cell := Some s;
   update_ime_area ~force:true s;
   (match Sdl.get_window_display_id !win with
@@ -1053,18 +1078,27 @@ let handle_input ?(timestamp_ns=Int64.max_int) (s : surf) input =
   let model = Lui_app.model s.driver.app in
   Terminal_app.activate model;
   Terminal_app.use_presented_panels (panel_rect s);
+  let pointer actions =
+    let d = s.driver in
+    let visual = List.fold_left (fun changed -> function
+      (* Hover, selection and divider position have already been applied.
+         Publish them (and reflow the terminal grid) once for the frame,
+         not via a complete reducer/layout pass for each motion packet. *)
+      | Terminal_app.Pumped _ -> d.content_dirty <- true; true
+      | action -> send action; changed) false actions in
+    if visual || model != Lui_app.model d.app then d.pointer_stamp <- Some timestamp_ns in
   (* Only one consumer per event: e.g. generic editable-field Cmd-V
      must not paste unbracketed bytes in addition to the terminal paste. *)
   (match input with
   | (Input.Button_up _ | Button_down _ | Move _ | Wheel_mods _) when model.palette_open ->
     apply_actions s (Multi.dispatch s input)
   | Input.Button_up (x, y, button, mods) ->
-    List.iter send (Terminal_app.win_mouse_up x y ~button:(terminal_button button) ~mods:(terminal_mods mods))
+    pointer (Terminal_app.win_mouse_up x y ~button:(terminal_button button) ~mods:(terminal_mods mods))
   | Input.Button_down (x, y, button, clicks, mods) ->
-    List.iter send (Terminal_app.win_mouse_down x y ~clicks ~button:(terminal_button button) ~mods:(terminal_mods mods))
+    pointer (Terminal_app.win_mouse_down x y ~clicks ~button:(terminal_button button) ~mods:(terminal_mods mods))
   | Input.Move (x, y) ->
     let mods = terminal_mods (mods_of_keymod (Sdl.get_mod_state ())) in
-    List.iter send (Terminal_app.win_mouse_move x y ~mods)
+    pointer (Terminal_app.win_mouse_move x y ~mods)
   | Input.Wheel_mods (dx, dy, mods) ->
     List.iter send (Terminal_app.win_wheel ~now:(surface_time_s s) dx dy (terminal_mods mods))
   | (Input.Text_editing _ | Input.Text_input _) when timestamp_ns <= s.driver.ime_cancelled_through -> ()
@@ -1113,7 +1147,17 @@ let handle_sdl_event e =
             !routed)
       | None -> Multi.find_focused windows, e in
     (match target, input_of_event e with
-     | Some s, Some input -> handle_input ~timestamp_ns:(Sdl.Event.value e).timestamp_ns s input
+     | Some s, Some input ->
+       let stamp = (Sdl.Event.value e).timestamp_ns in
+       (match input with
+        | (Input.Move (x,y) | Button_down (x,y,_,_,_) | Button_up (x,y,_,_)) when mouse_stats ->
+          let start = Sdl.get_ticks_ns () in
+          handle_input ~timestamp_ns:stamp s input;
+          let stop = Sdl.get_ticks_ns () in
+          let kind = match input with Move _ -> "move" | Button_down _ -> "down" | _ -> "up" in
+          log "mouse_event: win=%d kind=%s x=%.1f y=%.1f event=%Ld start=%Ld end=%Ld changed=%b"
+            s.driver.idx kind x y stamp start stop (s.driver.pointer_stamp = Some stamp)
+        | _ -> handle_input ~timestamp_ns:stamp s input)
      | _ -> ())
 
 (* Geometry diagnostics and synthetic inputs exercise the same router as SDL.
@@ -1536,11 +1580,9 @@ let () =
           else Sdl.wait_event_timeout (Some e)
             (int_of_float (Float.ceil (Float.max 0. !wait_ms)))) in
       Option.iter raise !live_resize_error;
-      if received
-      then begin
-        handle_sdl_event e;
-        drain_events e
-      end
+      (* Dispatch the wake event now. The very next loop drains all following
+         packets before its frame decision; no second empty Cocoa pump here. *)
+      if received then handle_sdl_event e
     end
   done);
   Multi.iter windows (fun s ->
@@ -1567,4 +1609,5 @@ let () =
   let ids = ref [] in
   Multi.iter windows (fun s -> ids := s.Multi.id :: !ids);
   List.iter close_window !ids;
+  Mlwin.release_cursors ();
   Sdl.quit ()
