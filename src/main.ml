@@ -878,16 +878,16 @@ let handle_sdl_event e =
            Letters/printables arrive as Text_input; named keys map to
            their terminal byte sequences in the app's Key action. *)
        (match input with
-        | Input.Button_up (_, _, _, _) ->
-          if Terminal_app.sel_release_window () then
-            ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
+        | Input.Button_up (bx, by, _, _) ->
+          List.iter (fun a -> ignore (Lui_app.send s.driver.app a))
+            (Terminal_app.win_mouse_up bx by)
         | Input.Button_down (bx, by, _, clicks, _) ->
-          if Terminal_app.sel_press_window ~clicks bx by then
-            ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
+          List.iter (fun a -> ignore (Lui_app.send s.driver.app a))
+            (Terminal_app.win_mouse_down bx by ~clicks)
         | Input.Move (mx, my) ->
           Terminal_app.mouse_xy := (mx, my);
-          if Terminal_app.sel_drag_window mx my then
-            ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
+          List.iter (fun a -> ignore (Lui_app.send s.driver.app a))
+            (Terminal_app.win_mouse_move mx my)
         | Input.Wheel_mods (_, dy, _) ->
           (* scrollback: SDL +y means content-up, i.e. back in history *)
           ignore (Lui_app.send s.driver.app (Terminal_app.Scroll_rows (int_of_float dy)))

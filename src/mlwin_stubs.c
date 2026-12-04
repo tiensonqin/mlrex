@@ -21,6 +21,46 @@ static void unify_one(id win) {
   /* keep the window movable by its background drag areas off: we drag
      the strip ourselves */
   ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setMovableByWindowBackground:"), 0);
+  /* the system titlebar drag competes with in-app tab dragging in the
+     unified strip: it moves the window underneath the pointer while the
+     app is trying to reorder tabs. Disable it — the strip implements
+     window dragging itself in OCaml (Wd_window). */
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setMovable:"), 0);
+}
+
+static void strip_close_shortcut(id app) {
+  /* SDL's default menus carry File→Close on cmd-w: AppKit performs
+     close on the key window before the event ever reaches SDL, so the
+     terminal never sees it. Walk the menu tree and clear any cmd-w
+     key equivalent — pane closing is handled in OCaml. */
+  typedef id (*msg_id)(id, SEL);
+  typedef long (*msg_len)(id, SEL);
+  id menu = ((msg_id)objc_msgSend)(app, sel_registerName("mainMenu"));
+  if (!menu) return;
+  id strcls = (id)objc_getClass("NSString");
+  id empty = ((id (*)(id, SEL, const char *))objc_msgSend)(
+      ((msg_id)objc_msgSend)(strcls, sel_registerName("alloc")),
+      sel_registerName("initWithUTF8String:"), "");
+  id items = ((msg_id)objc_msgSend)(menu, sel_registerName("itemArray"));
+  long n = ((msg_len)objc_msgSend)(items, sel_registerName("count"));
+  for (long i = 0; i < n; i++) {
+    id it = ((id (*)(id, SEL, long))objc_msgSend)(items, sel_registerName("objectAtIndex:"), i);
+    id sub = ((msg_id)objc_msgSend)(it, sel_registerName("submenu"));
+    if (!sub) continue;
+    id sitems = ((msg_id)objc_msgSend)(sub, sel_registerName("itemArray"));
+    long m = ((msg_len)objc_msgSend)(sitems, sel_registerName("count"));
+    for (long j = 0; j < m; j++) {
+      id sit = ((id (*)(id, SEL, long))objc_msgSend)(sitems, sel_registerName("objectAtIndex:"), j);
+      id ke = ((msg_id)objc_msgSend)(sit, sel_registerName("keyEquivalent"));
+      if (!ke) continue;
+      if (((msg_len)objc_msgSend)(ke, sel_registerName("length")) == 1) {
+        unsigned short c = ((unsigned short (*)(id, SEL, unsigned long))objc_msgSend)(
+            ke, sel_registerName("characterAtIndex:"), 0);
+        if (c == 'w')
+          ((void (*)(id, SEL, id))objc_msgSend)(sit, sel_registerName("setKeyEquivalent:"), empty);
+      }
+    }
+  }
 }
 
 CAMLprim value mlwin_unify(value unit) {
@@ -32,6 +72,7 @@ CAMLprim value mlwin_unify(value unit) {
   ((msg_l)objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0);
   typedef void (*msg_b)(id, SEL, int);
   ((msg_b)objc_msgSend)(app, sel_registerName("activateIgnoringOtherApps:"), 1);
+  strip_close_shortcut(app);
   id wins = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("windows"));
   long n = ((long (*)(id, SEL))objc_msgSend)(wins, sel_registerName("count"));
   for (long i = 0; i < n; i++) {

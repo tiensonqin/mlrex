@@ -426,7 +426,11 @@ let rec update_inner model action =
          | _ -> model)
       | "p" -> if mods.shift then { model with palette_open = not model.palette_open; palette_query = ""; version = model.version + 1 } else model
       | "t" -> if mods.shift then update_inner model Undo_close else new_tab model
-      | "w" -> close_active_tab model
+      | "w" -> update_inner model Close_pane
+      | "v" ->
+        (match Lui_shell.clipboard_read () with
+         | Some t when t <> "" -> write_to_focused model (Bytes.of_string t); model
+         | _ -> model)
       | "d" -> split_at_focus (not mods.shift) model
       | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
       | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
@@ -660,10 +664,18 @@ let cell_w_px = 8  (* nominal grid advance for column counting *)
    tab strip; each split divides its area by ratio, minus a 1px divider.
    Computing rects here keeps terminal sizes in sync without layout
    feedback. *)
+(* divider hit lanes, recorded during layout for window-level dragging:
+   lui's nested hit dispatch is unreliable under fully-tiled rows, so all
+   mouse routing happens at the window level *)
+type div_lane = { div_anim : anim; div_horiz : bool; div_x : int; div_y : int;
+                  div_w : int; div_h : int; div_origin : int; div_extent : int }
+let divider_lanes : div_lane list ref = ref []
+
 let compute_rects node =
   let wx, wy = !window_px in
   let total_w = max 0 wx and total_h = max 0 (wy - 34) in
   Hashtbl.reset pane_rects;
+  divider_lanes := [];
   let rec go x y w h = function
     | Leaf id -> Hashtbl.replace pane_rects id (x, y, w, h)
     | Split (horizontal, anim, a, b) ->
@@ -671,15 +683,26 @@ let compute_rects node =
       anim.px_extent <- (if horizontal then w else h);
       if horizontal then begin
         let w1 = int_of_float (float_of_int w *. ratio) in
+        divider_lanes := { div_anim = anim; div_horiz = true;
+                           div_x = x + w1 - 5; div_y = y; div_w = 11; div_h = h;
+                           div_origin = x; div_extent = w } :: !divider_lanes;
         go x y w1 h a;
         go (x + w1 + 1) y (max 0 (w - w1 - 1)) h b
       end else begin
         let h1 = int_of_float (float_of_int h *. ratio) in
+        divider_lanes := { div_anim = anim; div_horiz = false;
+                           div_x = x; div_y = y + h1 - 5; div_w = w; div_h = 11;
+                           div_origin = y; div_extent = h } :: !divider_lanes;
         go x y w h1 a;
         go x (y + h1 + 1) w (max 0 (h - h1 - 1)) b
       end
   in
   go 0 34 total_w total_h node
+
+let divider_at x y =
+  let xi, yi = int_of_float x, int_of_float y in
+  List.find_opt (fun d ->
+    xi >= d.div_x && xi < d.div_x + d.div_w && yi >= d.div_y && yi < d.div_y + d.div_h) !divider_lanes
 
 let sync_sizes () =
   Hashtbl.iter (fun id rt ->
@@ -982,7 +1005,123 @@ let sel_release_window () =
   sel_active_pane := -1;
   pid >= 0
 
-let pane_view send pane_id focused =
+(* ---------- window-level mouse routing ----------
+   lui's detail-target hit dispatch is unreliable for handlers nested
+   under fully-tiled rows/columns, so the window driver routes every
+   press/drag/release through here using the deterministic geometry we
+   compute ourselves. Priority: strip (y<34) → divider lanes → panes. *)
+
+let strip_h = 34.0
+let pill_stride = 152.0   (* width 148 + 2x margin_horizontal 2 *)
+let pill_x0 = 74.0        (* strip padding 4 + spacer 70 *)
+let hover_tab = ref (-1)
+
+let pill_at x y =
+  if y >= strip_h then None
+  else
+    let n = match !latest_model with Some m -> List.length m.tabs | None -> 0 in
+    let rec find i =
+      if i >= n then None
+      else
+        let x0 = pill_x0 +. float i *. pill_stride in
+        if x >= x0 && x < x0 +. pill_stride then Some i else find (i + 1)
+    in
+    find 0
+
+(* what is currently being dragged at window level *)
+type win_drag =
+  | Wd_none
+  | Wd_divider of div_lane
+  | Wd_tab of int * float * bool   (* index, press x, moved *)
+  | Wd_window of float * float * float * float
+let win_drag = ref Wd_none
+
+let strip_press x _y =
+  let n = match !latest_model with Some m -> List.length m.tabs | None -> 0 in
+  Printf.eprintf "WIN strip press x=%.0f n=%d pill=%s\n%!" x n (match pill_at x 0.0 with Some i -> string_of_int i | None -> "none");
+  match pill_at x 0.0 with
+  | Some i ->
+    let x0 = pill_x0 +. float i *. pill_stride in
+    if x >= x0 +. pill_stride -. 30.0 then
+      (* close button zone at the pill's right edge *)
+      [ Close_tab_at i ]
+    else begin
+      win_drag := Wd_tab (i, x, false);
+      []
+    end
+  | None ->
+    (* + button sits right after the last pill *)
+    let plus_x0 = pill_x0 +. float n *. pill_stride in
+    if x >= plus_x0 && x < plus_x0 +. 34.0 then [ New_tab ]
+    else begin
+      let mx, my = Mlwin.mouse_screen () in
+      let fx, fy, _, _ = Mlwin.frame () in
+      win_drag := Wd_window (mx, my, fx, fy);
+      []
+    end
+
+(* returns actions to dispatch; mutates drag state directly *)
+let win_mouse_down x y ~clicks =
+  if y < strip_h then strip_press x y
+  else match divider_at x y with
+    | Some d ->
+      win_drag := Wd_divider d;
+      []
+    | None ->
+      (match pane_at x y with
+       | Some pid ->
+         ignore (sel_press_window ~clicks x y);
+         [ Focus_pane pid; Pumped 1 ]
+       | None -> [])
+
+let win_mouse_move x y =
+  (* hover tracking drives the close-button visibility *)
+  let hv = match pill_at x y with Some i -> i | None -> -1 in
+  let hover_dirty = hv <> !hover_tab in
+  if hover_dirty then hover_tab := hv;
+  let acts = ref [] in
+  (match !win_drag with
+   | Wd_divider d ->
+     let pos = if d.div_horiz then x else y in
+     let ext = max 1 d.div_extent in
+     let ratio = Float.min 0.9 (Float.max 0.1 ((pos -. float d.div_origin) /. float ext)) in
+     d.div_anim.cur <- ratio;
+     d.div_anim.target <- ratio;
+     d.div_anim.vel <- 0.0;
+     acts := [ Pumped 1 ]
+   | Wd_tab (i, x0, moved) ->
+     let delta = x -. x0 in
+     let half = pill_stride /. 2.0 in
+     let move = if delta > half then 1 else if delta < -. half then -1 else 0 in
+     if move <> 0 then begin
+       let n = match !latest_model with Some m -> List.length m.tabs | None -> 0 in
+       if i + move >= 0 && i + move < n then begin
+         win_drag := Wd_tab (i + move, x0 +. float move *. pill_stride, true);
+         acts := [ Move_tab move; Pumped 1 ]
+       end
+     end else if not moved then win_drag := Wd_tab (i, x0, false)
+   | Wd_window (mx0, my0, fx0, fy0) ->
+     let mx, my = Mlwin.mouse_screen () in
+     Mlwin.move_window (fx0 +. (mx -. mx0)) (fy0 +. (my -. my0));
+     acts := []
+   | Wd_none ->
+     if sel_drag_window x y then acts := [ Pumped 1 ]);
+  let acts = if hover_dirty then Pumped 1 :: !acts else !acts in
+  acts
+
+let win_mouse_up x _y =
+  let acts = ref [] in
+  (match !win_drag with
+   | Wd_tab (i, _, moved) ->
+     if not moved then acts := [ Select_tab i ];
+     win_drag := Wd_none
+   | Wd_divider _ | Wd_window _ -> win_drag := Wd_none
+   | Wd_none -> ());
+  if sel_release_window () then acts := Pumped 1 :: !acts;
+  ignore x;
+  !acts
+
+let pane_view _send pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
   | Some rt ->
@@ -1007,21 +1146,6 @@ let pane_view send pane_id focused =
       ~border_color:(if focused then "#3d4266" else card_border)
       ~border_width:1
       ~padding:9
-      ~on_pointer_down:(fun d ->
-        Printf.eprintf "PANE down id=%d x=%.0f y=%.0f\n%!" pane_id d.x d.y;
-        ignore (send (Focus_pane pane_id));
-        if rt.gesture = 0n then rt.gesture <- Mlterm.gesture_create ();
-        (match cell_at_pixel pane_id d.x d.y with
-         | Some (col, row) ->
-           let refb = Mlterm.grid_ref_raw rt.term ~x:col ~y:row in
-           if Bytes.length refb = 24 then begin
-             sel_active_pane := pane_id;
-             let ns = Int64.of_float (Unix.gettimeofday () *. 1e9) in
-             apply_sel rt (Mlterm.press_raw rt.gesture rt.term refb d.x d.y ns);
-             Printf.eprintf "SEL press col=%d row=%d sel=%s\n%!" col row (match rt.sel with Some (a,b,c,e) -> Printf.sprintf "%d,%d-%d,%d" a b c e | None -> "none");
-             ignore (send (Pumped 1))
-           end else Printf.eprintf "SEL press empty-ref col=%d row=%d\n%!" col row
-         | None -> Printf.eprintf "SEL press: outside grid x=%.0f y=%.0f\n%!" d.x d.y))
       rows
 
 (* The split tree lays out recursively: each split is a row or column
@@ -1030,36 +1154,11 @@ let rec node_view send focus_id = function
   | Leaf id -> pane_view send id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
     let va = node_view send focus_id a and vb = node_view send focus_id b in
-    let start_drag (d : pointer_detail) =
-      drag_state := Some (anim, horizontal, (if horizontal then d.x else d.y), anim.cur)
-    in
-    let move_drag (d : pointer_detail) =
-      match !drag_state with
-      | Some (a, horiz, start_pos, start_ratio) when a == anim && horiz = horizontal ->
-        if anim.px_extent > 0 then begin
-          let pos = if horizontal then d.x else d.y in
-          let delta = (pos -. start_pos) /. float_of_int anim.px_extent in
-          let r = Float.max 0.1 (Float.min 0.9 (start_ratio +. delta)) in
-          (* drag is direct manipulation: the spring follows instantly *)
-          anim.cur <- r;
-          anim.target <- r;
-          anim.vel <- 0.0;
-          ignore (send (Pumped 1))
-        end
-      | _ -> ()
-    in
-    let end_drag (_ : pointer_detail) =
-      drag_state := None
-    in
+    (* divider drag is routed at the window level; the visual lane is a
+       transparent strip in the gap between cards *)
     let divider =
-      (* the cards' margins already separate visually: the drag lane is
-         a transparent strip in the gap *)
-      if horizontal then
-        row ~width:2
-          ~on_pointer_down:start_drag ~on_pointer_move:move_drag ~on_pointer_up:end_drag []
-      else
-        row ~height:2
-          ~on_pointer_down:start_drag ~on_pointer_move:move_drag ~on_pointer_up:end_drag []
+      if horizontal then row ~width:2 []
+      else row ~height:2 []
     in
     let r = Float.max 0.02 (Float.min 0.98 anim.cur) in
     if horizontal then
@@ -1076,7 +1175,7 @@ let strip_drag : (float * float * float * float) option ref = ref None
 let tab_drag : (int * float) option ref = ref None  (* tab index, last x *)
 
 (* Tab strip: a row of tab buttons. *)
-let strip_view m send : t =
+let strip_view m _send : t =
   let tabs = List.mapi (fun i (t : tab) ->
     let cur = i = m.active in
     let label =
@@ -1092,26 +1191,12 @@ let strip_view m send : t =
             | _ -> p))
       | _ -> t.title
     in
-    (* Rex-style pill: fixed width, truncate, close always visible but dim *)
+    (* Rex-style pill: fixed width, truncate, close visible on hover only.
+       All mouse interaction is routed at the window level — no handlers
+       here, this is pure visual output. *)
     [ row ~cross:`center ~width:148 ~height:26
         ~background:(if cur then "#2e3252" else "#00000000")
         ~corner_radius:7 ~margin_horizontal:2
-        ~on_pointer_down:(fun d ->
-          tab_drag := Some (i, d.x);
-          ignore (send (Select_tab i)))
-        ~on_pointer_move:(fun d ->
-          (match !tab_drag with
-           | Some (di, x0) when di = i ->
-             (* crossing half a pill-width (76px) from the press origin
-                swaps once in that direction, then rebases *)
-             let delta = d.x -. x0 in
-             let move = if delta > 76.0 then 1 else if delta < -76.0 then -1 else 0 in
-             if move <> 0 then begin
-               tab_drag := Some (i + move, x0 +. (float move *. 152.));
-               ignore (send (Move_tab move))
-             end
-           | _ -> ()))
-        ~on_pointer_up:(fun _ -> tab_drag := None)
         [ text ~value:(if t.activity then "● " else "")
             ~foreground:"#5c9dff" ~font_size:"9" ~white_space:`nowrap [];
           text ~value:label
@@ -1119,35 +1204,17 @@ let strip_view m send : t =
             ~font_size:"12" ~padding_horizontal:9 ~white_space:`nowrap
             ~text_alignment:`center
             ~truncate:true ~grow:1. [];
-          text ~value:"×" ~foreground:(if cur then "#9a9db8" else "#464963")
-            ~font_size:"13" ~padding_horizontal:7
-            ~on_press:(fun () -> ignore (send (Close_tab_at i))) [] ] ])
+          text ~value:(if !hover_tab = i then "×" else "")
+            ~foreground:(if cur then "#9a9db8" else "#464963")
+            ~font_size:"13" ~padding_horizontal:7 ~width:21 [] ] ])
     m.tabs
   in
   let tabs = List.flatten tabs in
   let new_btn =
     text ~value:"+" ~foreground:"#6a6d84" ~font_size:"15"
-      ~padding_horizontal:9 ~padding_vertical:2 ~white_space:`nowrap
-      ~on_press:(fun () -> ignore (send New_tab)) []
+      ~padding_horizontal:9 ~padding_vertical:2 ~white_space:`nowrap []
   in
-  (* strip doubles as the window drag lane (unified titlebar): track the
-     pointer in screen coordinates so the window follows exactly *)
-  let strip_drag_state = strip_drag in
-  let down (_ : pointer_detail) =
-    let mx, my = Mlwin.mouse_screen () in
-    let fx, fy, _, _ = Mlwin.frame () in
-    strip_drag_state := Some (mx, my, fx, fy)
-  in
-  let move (_ : pointer_detail) =
-    match !strip_drag_state with
-    | Some (mx0, my0, fx0, fy0) ->
-      let mx, my = Mlwin.mouse_screen () in
-      Mlwin.move_window (fx0 +. (mx -. mx0)) (fy0 +. (my -. my0))
-    | None -> ()
-  in
-  let up (_ : pointer_detail) = strip_drag := None in
   row ~height:34 ~cross:`center ~padding_horizontal:4
-    ~on_pointer_down:down ~on_pointer_move:move ~on_pointer_up:up
     ([ row ~width:70 [] ] @ tabs @ [ new_btn ])
 
 let palette_view m send : t list =
