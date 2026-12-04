@@ -140,29 +140,37 @@ strip. Floating panes continue to persist as they do today.
 - The binary split tree remains the model within a column's vertical stack
   only; the implementation can reuse most of the split-tree rendering with
   a strip wrapper, rather than inventing a second layout engine.
-### Strip direction
+### Column vertical scrolling (tiled mode)
 
-The strip has a **direction**: horizontal (columns, the default) or
-vertical (rows). In vertical mode the layout mirrors the horizontal
-semantics exactly:
+Independent of the strip layout, individual **columns in tiled mode** may
+enter vertical scrolling. The motivating scenario is replacing the Logseq
+right sidebar: a sidebar-like column whose panes stay full-height instead
+of being compressed, scrollable as a vertical strip of panes.
 
-- Rows are uniform height and extend beyond the bottom edge.
-- Splitting down inside a row creates a new row below it; splitting
-  right inside a row stacks horizontally within the row.
-- The viewport is a vertical pixel offset; focus-follow, spring
-  animation, peek keys (`cmd+alt+up/down` scroll one row), wheel
-  interaction (vertical wheel/trackpad pans the strip; horizontal wheel
-  pans nothing in vertical mode since scrollback uses the dominant
-  axis), row open/close animations, undo-close, and mode switching all
-  mirror the horizontal behavior.
-- Direction is per tab, session-persisted, and configurable via
-  `default_layout_direction` in `~/.mlrex/config.json` (`horizontal` |
-  `vertical`); a palette command "Toggle Strip Direction" flips it for
-  the focused tab.
+- In tiled mode a column (the rightmost column by default) can be
+  toggled into **column-scroll** state with a palette command ("Toggle
+  Column Scroll") or `ctrl+shift+S` while focus is in that column.
+- In column-scroll state, panes in the column no longer divide the
+  column height: each keeps a uniform full height (config
+  `scroll_row_height`, 0 = auto: full content height), arranged in a
+  vertical strip that may extend beyond the column's bottom edge.
+- The column has its own vertical viewport offset. Vertical wheel /
+  trackpad over the column scrolls the pane strip (the same
+  focus-follow + spring-snap rules as the horizontal strip apply:
+  nearest-edge minimal scroll when focus changes within the column,
+  spring-animated). Terminal scrollback scrolling inside a pane keeps
+  working with `shift+wheel` or when the column viewport is already at
+  rest on that pane and the pane has scrollback — read the existing
+  strip-vs-scrollback disambiguation and mirror it vertically.
+- Focus navigation `ctrl+cmd+up/down` moves within the column strip
+  with the viewport following; moving focus out of the column leaves
+  the viewport where it is.
+- Column-scroll state is per column, per tab, session-persisted.
 
 - Out of scope (v1): minimap/edge indicators, per-column resize,
   drag-to-reorder with the mouse, rubber-banding beyond strip ends
-  (spring snap only).
+  (spring snap only), multiple simultaneous column-scroll columns in
+  one tab.
 
 ## Alternatives considered
 
