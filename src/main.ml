@@ -1143,6 +1143,11 @@ let script_input (s : surf) action =
     let t = Terminal_app.active_tab m in
     log "inspect active=%d focus=%d tabs=%d menu=%b zoom=%d" m.active t.focus
       (List.length m.tabs) (m.menu <> None) t.zoomed_pane;
+    log "layout=%s offset=%.2f target=%.2f column_width=%d columns=%s"
+      (Terminal_app.layout_name t.layout) t.motion.offset.cur t.motion.offset.target
+      (Terminal_app.column_width m)
+      (Terminal_app.columns_of t.root |> List.map (fun s -> String.concat ":" (List.map string_of_int s))
+       |> String.concat ",");
     log "cursor=%s" !(Terminal_app.cursor_shape);
     List.iter (fun (p : Terminal_app.floating) ->
       log "float pane=%d x=%d y=%d width=%d height=%d layer=%d minimized=%b"
@@ -1183,6 +1188,13 @@ let script_input (s : surf) action =
   | ["enter"] -> input (Input.Key_down (Return, mods, false))
   | ["backspace"] -> input (Input.Key_down (Backspace, mods, false))
   | ["left"] -> input (Input.Key_down (Arrow_left, mods, false))
+  | ["ctrl-shift-l"] -> input (Input.Key_down (Input.key_of_sdl_scancode 15,
+      {mods with ctrl=true; shift=true}, false))
+  | [(("peek" | "focus" | "move-pane") as command); direction] ->
+    let key = match direction with "left" -> Input.Arrow_left | "right" -> Arrow_right
+      | "up" -> Arrow_up | _ -> Arrow_down in
+    input (Input.Key_down (key, {meta=command<>"move-pane"; alt=command="peek";
+      shift=command="move-pane"; ctrl=command<>"peek"}, false))
   | ["cmd-alt-enter"] -> input (Input.Key_down (Return, {mods with meta=true; alt=true}, false))
   | ["cmd-alt-m"] -> input (Input.Key_down (Input.key_of_sdl_scancode 16, {mods with meta=true; alt=true}, false))
   | ["shift-enter"] -> input (Input.Key_down (Return, {mods with shift=true}, false))
@@ -1191,6 +1203,7 @@ let script_input (s : surf) action =
   | "editing" :: text -> text_event (Text_editing (String.concat ":" text, 0, 0))
   | "type" :: text -> text_event (Text_input (String.concat ":" text))
   | ["wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, mods))
+  | ["wheel"; dx; dy] -> input (Input.Wheel_mods (float_of_string dx, float_of_string dy, mods))
   | [kind; xs; ys] ->
     (match float_of_string_opt xs, float_of_string_opt ys with
      | Some x, Some y ->
@@ -1420,7 +1433,7 @@ let () =
            | "nexttab" -> Some Terminal_app.Next_tab
            | "closepane" -> Some Terminal_app.Close_pane
            | "undo" -> Some Terminal_app.Undo_close
-           | ("float" | "newfloat" | "dock" | "minimize" | "minimizeall" | "restoreall") as tag ->
+           | ("float" | "newfloat" | "dock" | "minimize" | "minimizeall" | "restoreall" | "layout") as tag ->
              Some (Terminal_app.cmd_action tag)
            | "palette" -> Some Terminal_app.Palette_toggle
            | "scrollup" -> Some (Terminal_app.Scroll_rows 5)

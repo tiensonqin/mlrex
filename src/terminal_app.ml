@@ -89,6 +89,11 @@ let font_family = match setting "font_family" with
 let font_families = if font_family = "Menlo" then "Menlo" else font_family ^ ", Menlo"
 let scrollback_lines = match setting "scrollback_lines" with
   | Some (Int n) when n >= 0 -> Some n | _ -> None
+type layout_mode = Tile | Scroll
+let layout_name = function Tile -> "tiled" | Scroll -> "scrolling"
+let default_layout = if setting "default_layout" = Some (Str "scrolling") then Scroll else Tile
+let scroll_column_width = match setting "scroll_column_width" with
+  | Some (Int n) when n > 0 -> min 16384 n | _ -> 0
 let light = ref (setting "theme" = Some (Str "light"))
 let toggle_theme () =
   light := not !light;
@@ -220,6 +225,54 @@ type node =
   | Leaf of int                          (* pane id *)
   | Split of bool * anim * node * node   (* horizontal?, ratio anim, first, second *)
 
+let spring at = {cur=at; target=at; vel=0.; closing_pane=0; px_extent=0}
+type frame = int * int * int * int
+type transition = { source : (int,frame) Hashtbl.t; progress : anim }
+type strip_motion = {
+  offset : anim; mutable pan_wait : float; mutable transition : transition option;
+  mutable metrics : (int * int) option;
+}
+let strip_motion px = {offset=spring (float px); pan_wait=0.; transition=None; metrics=None}
+
+(* The tree remains the sole owner of live tiles. A horizontal fork places
+   its right child after its left child's columns; a vertical fork stacks
+   its children at the same column origin. This projection is linear even
+   for a very unbalanced tree. An unedited round trip keeps all tiled ratios. *)
+let columns_of root =
+  let buckets = Hashtbl.create 8 in
+  let rec place i = function
+    | Empty -> i
+    | Leaf id ->
+      Hashtbl.replace buckets i (id :: Option.value ~default:[] (Hashtbl.find_opt buckets i));
+      i+1
+    | Split (horizontal,_,a,b) ->
+      let next = place i a in
+      max next (place (if horizontal then next else i) b) in
+  let n = place 0 root in
+  List.init n (fun i -> List.rev (Hashtbl.find buckets i))
+
+let tree_of_columns columns =
+  let join horizontal nodes =
+    let a = Array.of_list nodes in
+    let rec build i n = if n=0 then Empty else if n=1 then a.(i) else
+      let k = n/2 in
+      Split (horizontal,spring (float k /. float n),build i k,build (i+k) (n-k)) in
+    build 0 (Array.length a) in
+  join true (List.map (fun stack -> join false (List.map (fun id -> Leaf id) stack)) columns)
+
+let locate id columns =
+  List.find_mapi (fun c stack -> Option.map (fun r -> c,r,stack)
+    (List.find_index ((=) id) stack)) columns
+
+let rec insert i item = function
+  | [] -> [item]
+  | xs when i<=0 -> item :: xs
+  | x::xs -> x :: insert (i-1) item xs
+
+let map_at i f xs = List.mapi (fun j x -> if i=j then f x else x) xs
+let without_pane id = List.filter_map (fun stack -> match List.filter ((<>) id) stack with
+  | [] -> None | rest -> Some rest)
+
 type floating = {
   pane : int; x : int; y : int; width : int; height : int;
   layer : int; minimized : bool;
@@ -230,6 +283,9 @@ type tab = {
   mutable title : string;
   mutable custom_title : string;   (* user rename; takes precedence when non-empty *)
   root : node;
+  layout : layout_mode;
+  motion : strip_motion;
+  exiting : (int * bool) list;           (* presentation only; true = collapsing column *)
   floating : floating list;
   landing : int option;                  (* tiled leaf still presented by the moving overlay *)
   focus : int;                           (* focused pane id *)
@@ -237,7 +293,7 @@ type tab = {
   mutable activity : bool;               (* output arrived while unfocused *)
 }
 
-type placement = Tiled of bool list * bool | Floating of floating
+type placement = Tiled of bool list * bool | Strip_slot of int * int * bool | Floating of floating
 
 type menu_target = Pane_menu of int | Tab_menu of int
 type context = { at_x : int; at_y : int; target : menu_target }
@@ -293,6 +349,7 @@ type action =
   | Split_right | Split_down
   | Split_left | Split_up
   | Move_tab of int
+  | Toggle_layout | Move_pane of string | Peek of int | Pan_strip of float | Focus_edge of bool
   | Close_pane
   | New_floating_pane | Float_pane | Dock_pane | Finish_dock of int
   | Minimize_pane | Restore_pane of int | Minimize_all | Restore_all
@@ -374,11 +431,14 @@ let model_of_tabs tabs active =
     req_notify = 0; req_clipboard = 0; req_a11y = 0;
     items = []; badge = "" }
 
+let fresh_tab id =
+  {tab_id=id; title="shell"; custom_title=""; root=Leaf id; layout=default_layout;
+   motion=strip_motion 0; exiting=[]; floating=[]; landing=None; focus=id; zoomed_pane=0; activity=false}
+
 let initial () =
   let id = fresh_id () in
   ignore (spawn_pane id 100 30);
-  model_of_tabs [{tab_id=id; title="shell"; custom_title=""; root=Leaf id;
-                  floating=[]; landing=None; focus=id; zoomed_pane=0; activity=false}] 0
+  model_of_tabs [fresh_tab id] 0
 
 let rec iter_panes f = function
   | Empty -> ()
@@ -386,6 +446,7 @@ let rec iter_panes f = function
   | Split (_,_,a,b) -> iter_panes f a; iter_panes f b
 
 let iter_tab f t = iter_panes f t.root; List.iter (fun p -> f p.pane) t.floating
+let forget_exits t = List.iter (fun (id,_) -> Hashtbl.remove registry id) t.exiting
 let dispose_model m =
   let rec release = function
     | Empty -> () | Leaf id -> detach_pane id
@@ -394,14 +455,58 @@ let dispose_model m =
          its explicit kill instead of leaving an unreferenced server shell. *)
       if a.closing_pane <> 0 then kill_pane a.closing_pane;
       release left; release right in
-  List.iter (fun t -> release t.root; List.iter (fun p -> detach_pane p.pane) t.floating) m.tabs
+  List.iter (fun t -> release t.root; forget_exits t;
+    List.iter (fun p -> detach_pane p.pane) t.floating) m.tabs
+
+let font_metrics_cache = Hashtbl.create 4
+let metrics_for_font size = match Hashtbl.find_opt font_metrics_cache size with
+  | Some metrics -> metrics
+  | None ->
+    let cell_w = if font_family = "Menlo" then 0.6023 *. float_of_int size else
+      let families = String.split_on_char ',' font_families |> List.map String.trim
+                     |> List.filter ((<>) "") in
+      let f = Lui_text.create ~families ~size:(float size) () in
+      max 1. (fst (Lui_text.measure f "MMMMMMMMMM") /. 10.) in
+    let cell_h_px = size + 3 in
+    let cell_w_px = max 1 (int_of_float (Float.round cell_w)) in
+    let metrics = cell_w, cell_h_px, cell_w_px in
+    Hashtbl.add font_metrics_cache size metrics; metrics
+
+let card_margin = 4
+let card_padding = 9
+let inset = card_margin + 1 + card_padding
+let column_width m =
+  if scroll_column_width > 0 then scroll_column_width else
+  let advance,_,_ = metrics_for_font m.font_size in
+  max (int_of_float (ceil (80. *. advance)) + 2*inset) (fst !(m.dimensions) / 3)
+
+let limit_offset m count px =
+  Float.max 0. (Float.min px (float (count * column_width m - fst !(m.dimensions))))
+
+let boundary m px = Float.round (px /. float (column_width m)) *. float (column_width m)
+
+let scroll_to m t count px =
+  t.motion.pan_wait <- 0.;
+  t.motion.offset.target <- limit_offset m count px
+
+let reveal m t =
+  if t.layout = Scroll && t.zoomed_pane = 0 then
+    let columns = columns_of t.root in
+    t.motion.offset.target <- limit_offset m (List.length columns) t.motion.offset.target;
+    Option.iter (fun (i,_,_) ->
+      let w = column_width m and view = fst !(m.dimensions) in
+      let a = float (i*w) and b = float ((i+1)*w-view) in
+      (* If the column is wider than the window, keep the visible slice. *)
+      scroll_to m t (List.length columns)
+        (Float.max (min a b) (Float.min (max a b) t.motion.offset.cur)))
+      (locate t.focus columns)
 
 module Session = struct
   open Files
   type leaf = { saved:int; cwd:string; sid:string option }
   type tree = Pane of leaf | Branch of bool * float * tree * tree
   type saved_tab = { name:string; tree:tree option; panels:(floating * leaf) list;
-                     focused:int; zoom:int }
+                     focused:int; zoom:int; mode:layout_mode; columns:int list list; offset:int }
   type window = { width:int; height:int; selected:int; tabs:saved_tab list }
 
   let pane_fields id =
@@ -424,7 +529,12 @@ module Session = struct
       ("height",Int p.height) :: ("layer",Int p.layer) :: ("minimized",Bool p.minimized) ::
       pane_fields p.pane) in
     let tab t = Obj (["title",Str t.custom_title; "tree",encode_node t.root;
+                     "layout_mode",Str (layout_name t.layout);
                      "focus",Int t.focus; "zoom",Int t.zoomed_pane] @
+                     (if t.layout = Tile then [] else
+                       ["columns",Arr (List.map (fun stack -> Arr (List.map (fun id -> Int id) stack))
+                                           (columns_of t.root));
+                        "viewport_offset",Int (int_of_float (boundary m t.motion.offset.target))]) @
                      (if t.floating=[] then [] else ["floating",Arr (List.map panel t.floating)])) in
     Obj ["width",Int w; "height",Int h; "active",Int m.active; "tabs",Arr (List.map tab m.tabs)]
 
@@ -477,7 +587,20 @@ module Session = struct
         | None -> [] | Some (Arr ps) -> List.map panel ps | _ -> invalid () in
       let tree = match get value "tree" with
         | Null when panels <> [] -> None | json -> Some (tree json) in
-      {name=str (get value "title"); tree; panels;
+      let mode,columns,offset = match List.assoc_opt "layout_mode" (obj value) with
+        | None | Some (Str "tiled") -> Tile,[],0
+        | Some (Str "scrolling") ->
+          let refs = Hashtbl.copy seen in
+          List.iter (fun (_,leaf) -> Hashtbl.remove refs leaf.saved) panels;
+          let stack v = List.map (fun item -> let id = int item in
+            if not (Hashtbl.mem refs id) then invalid ();
+            Hashtbl.remove refs id; id) (nonempty v) in
+          let cols = match get value "columns" with Arr xs -> List.map stack xs | _ -> invalid () in
+          let px = int (get value "viewport_offset") in
+          if px<0 || Hashtbl.length refs<>0 then invalid ();
+          Scroll,cols,px
+        | _ -> invalid () in
+      {name=str (get value "title"); tree; panels; mode; columns; offset;
        focused=int (get value "focus"); zoom=int (get value "zoom")} in
     let window v =
       let tabs = List.map tab (nonempty (get v "tabs")) in
@@ -511,16 +634,24 @@ module Session = struct
           let a = make a in
           Split (h,{cur=r; target=r; vel=0.; closing_pane=0; px_extent=0},a,make b) in
       let root = Option.fold ~none:Empty ~some:make t.tree in
+      let root = if t.mode=Tile then root else
+        let cols = List.map (List.map (Hashtbl.find ids)) t.columns in
+        if columns_of root = cols then root else tree_of_columns cols in
       let zoomed_pane = Option.value ~default:0 (Hashtbl.find_opt ids t.zoom) in
       let floating = List.map (fun (p,leaf) -> {p with pane=spawn leaf}) t.panels in
-      let tab = {root; floating; landing=None; focus=0; zoomed_pane; tab_id=fresh_id ();
+      let tab = {root; layout=t.mode; motion=strip_motion t.offset; exiting=[];
+                 floating; landing=None; focus=0; zoomed_pane; tab_id=fresh_id ();
                  title="shell"; custom_title=t.name; activity=false} in
       let focus = match Hashtbl.find_opt ids t.focused with
         | Some id when not (Option.exists (fun p -> p.minimized) (find_float tab id)) -> id
         | _ -> fallback_focus tab in
       {tab with focus} in
     try Some (focus, List.map (fun w -> let m = model_of_tabs (List.map tab w.tabs) w.selected in
-      m.dimensions := w.width,w.height; m) ws)
+      m.dimensions := w.width,w.height;
+      List.iter (fun t ->
+        let a = t.motion.offset in
+        a.cur <- limit_offset m (List.length (columns_of t.root)) a.cur; a.target <- a.cur) m.tabs;
+      m) ws)
     with (Failure _ | Unix.Unix_error _ | End_of_file | Session_wire.Invalid) as e ->
       List.iter (fun (id,kill) -> release_pane ~kill id) !created;
       Printf.eprintf "mlrex: cannot start restored shells: %s\n%!" (Printexc.to_string e); None
@@ -529,6 +660,9 @@ end
 let active_tab m = List.nth m.tabs m.active
 
 let replace_tab m t =
+  let old = active_tab m in
+  if old.layout <> t.layout || old.focus <> t.focus || old.root != t.root ||
+     old.zoomed_pane <> t.zoomed_pane then reveal m t;
   {m with tabs=List.mapi (fun i old -> if i=m.active then t else old) m.tabs;
           version=m.version+1}
 
@@ -657,23 +791,29 @@ let split_at_focus ?(before = false) horizontal m =
   let cur = if before then 0.0 else 1.0 in
   let anim = { cur; target = 0.5; vel = 0.0; closing_pane = 0; px_extent = 0 } in
   let tiled = if find_float t t.focus <> None then first_pane t.root else t.focus in
-  let root = if tiled=0 then Leaf id else map_leaf tiled (fun () ->
+  let root = if tiled=0 then Leaf id else if t.layout=Scroll then
+    let cols = columns_of t.root in
+    let c,r,_ = Option.get (locate tiled cols) in
+    let step = if before then 0 else 1 in
+    tree_of_columns (if horizontal then insert (c+step) [id] cols
+                     else map_at c (insert (r+step) id) cols)
+  else map_leaf tiled (fun () ->
     if before then Split (horizontal, anim, Leaf id, Leaf tiled)
     else Split (horizontal, anim, Leaf tiled, Leaf id)) t.root in
-  let tabs = List.mapi (fun i x -> if i = m.active then { x with root; focus = id; zoomed_pane = 0 } else x) m.tabs in
-  { m with tabs; version = m.version + 1 }
+  replace_tab m {t with root; focus=id; zoomed_pane=0}
 
 let close_active_tab m =
   let t = active_tab m in
   (* kill all panes of the tab *)
   iter_tab kill_pane t;
+  forget_exits t;
   let tabs = List.filteri (fun i _ -> i <> m.active) m.tabs in
   match tabs with
   | [] ->
     (* no tabs left: spawn a fresh one so the window is never empty *)
     let id = fresh_id () in
     ignore (spawn_pane ~font_size:m.font_size id 100 30);
-    { m with tabs = [ { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; floating=[]; landing=None; focus = id; zoomed_pane = 0; activity = false } ];
+    { m with tabs = [fresh_tab id];
              active = 0; version = m.version + 1 }
   | _ ->
     { m with tabs; active = max 0 (min (List.length tabs - 1) m.active); version = m.version + 1 }
@@ -681,7 +821,7 @@ let close_active_tab m =
 let new_tab m =
   let id = fresh_id () in
   ignore (spawn_pane ~font_size:m.font_size id 100 30);
-  let t = { tab_id = id; title = "shell"; custom_title = ""; root = Leaf id; floating=[]; landing=None; focus = id; zoomed_pane = 0; activity = false } in
+  let t = fresh_tab id in
   { m with tabs = m.tabs @ [ t ]; active = List.length m.tabs;
            version = m.version + 1 }
 
@@ -696,8 +836,8 @@ let commands : cmd list = [
   { cmd_name = "Split Left"; cmd_hint = "cmd-alt-left"; cmd_tag = "splitleft" };
   { cmd_name = "Split Down"; cmd_hint = "cmd-shift-d"; cmd_tag = "splitdown" };
   { cmd_name = "Split Up"; cmd_hint = "cmd-alt-up"; cmd_tag = "splitup" };
-  { cmd_name = "Move Tab Left"; cmd_hint = "ctrl-shift-left"; cmd_tag = "movetableft" };
-  { cmd_name = "Move Tab Right"; cmd_hint = "ctrl-shift-right"; cmd_tag = "movetabright" };
+  { cmd_name = "Move Tab Left"; cmd_hint = "cmd-ctrl-shift-left"; cmd_tag = "movetableft" };
+  { cmd_name = "Move Tab Right"; cmd_hint = "cmd-ctrl-shift-right"; cmd_tag = "movetabright" };
   { cmd_name = "Rename Tab"; cmd_hint = "type a name"; cmd_tag = "renametab" };
   { cmd_name = "Focus Pane Left"; cmd_hint = "cmd-ctrl-left"; cmd_tag = "focusleft" };
   { cmd_name = "Focus Pane Right"; cmd_hint = "cmd-ctrl-right"; cmd_tag = "focusright" };
@@ -714,6 +854,13 @@ let commands : cmd list = [
   { cmd_name = "Move Divider Up"; cmd_hint = "ctrl-alt-up"; cmd_tag = "resizeup" };
   { cmd_name = "Move Divider Down"; cmd_hint = "ctrl-alt-down"; cmd_tag = "resizedown" };
   { cmd_name = "Close Pane"; cmd_hint = ""; cmd_tag = "closepane" };
+  { cmd_name = "Toggle Layout"; cmd_hint = "ctrl-shift-L"; cmd_tag = "layout" };
+  { cmd_name = "Focus Leftmost Column"; cmd_hint = "visible columns"; cmd_tag = "leftmost" };
+  { cmd_name = "Focus Rightmost Column"; cmd_hint = "visible columns"; cmd_tag = "rightmost" };
+  { cmd_name = "Move Pane Left"; cmd_hint = "ctrl-shift-left (strip)"; cmd_tag = "moveleft" };
+  { cmd_name = "Move Pane Right"; cmd_hint = "ctrl-shift-right (strip)"; cmd_tag = "moveright" };
+  { cmd_name = "Move Pane Up"; cmd_hint = "ctrl-shift-up (strip)"; cmd_tag = "moveup" };
+  { cmd_name = "Move Pane Down"; cmd_hint = "ctrl-shift-down (strip)"; cmd_tag = "movedown" };
   { cmd_name = "Float Pane"; cmd_hint = "cmd-alt-return"; cmd_tag = "float" };
   { cmd_name = "New Floating Pane"; cmd_hint = ""; cmd_tag = "newfloat" };
   { cmd_name = "Dock Pane"; cmd_hint = "cmd-alt-return"; cmd_tag = "dock" };
@@ -730,6 +877,10 @@ let commands : cmd list = [
 ]
 
 let cmd_action = function
+  | "layout" -> Toggle_layout
+  | "leftmost" -> Focus_edge false | "rightmost" -> Focus_edge true
+  | "moveleft" -> Move_pane "left" | "moveright" -> Move_pane "right"
+  | "moveup" -> Move_pane "up" | "movedown" -> Move_pane "down"
   | "save" -> Save_session | "restore" -> Restore_session
   | "killserver" -> Kill_server
   | "theme" -> Toggle_theme
@@ -774,6 +925,11 @@ let fuzzy_match query name =
 
 let pane_rects : (int, int * int * int * int) Hashtbl.t = Hashtbl.create 8  (* id -> x,y,w,h *)
 let pane_sizes : (int, int * int) Hashtbl.t = Hashtbl.create 8
+(* Window projections serve existing cell/header/find logic. The strip
+   index excludes departing panes and floats; the latter are hit first in
+   window coordinates, even when their native overlay is in flight. *)
+let strip_hit_rects : (int,frame) Hashtbl.t = Hashtbl.create 8
+let projected_offset = ref None
 let mouse_xy = ref (0.0, 0.0)
 
 let strip_height = 34
@@ -813,7 +969,9 @@ let add_float m ~detach =
   let panel = {pane=id; x=32+offset; y=24+offset;
                width=max 180 (min 680 (w*2/3)); height=max 120 (min 460 ((h-strip_height)*2/3));
                layer; minimized=false} in
-  let root = if detach then Option.value ~default:Empty (remove_leaf id t.root) else t.root in
+  let root = if not detach then t.root else if t.layout=Scroll then
+    tree_of_columns (without_pane id (columns_of t.root))
+    else Option.value ~default:Empty (remove_leaf id t.root) in
   replace_tab m {t with root; focus=id; zoomed_pane=(if detach then 0 else t.zoomed_pane);
                         landing=None; floating=floating @ [panel]}
 
@@ -822,7 +980,8 @@ let dock_pane m =
   match find_float t t.focus with
   | None -> m
   | Some p ->
-    let root = match t.root with Empty -> Leaf p.pane | root ->
+    let root = if t.layout=Scroll then tree_of_columns (columns_of t.root @ [[p.pane]])
+      else match t.root with Empty -> Leaf p.pane | root ->
       Split (true, {cur=0.5; target=0.5; vel=0.; closing_pane=0; px_extent=0}, root, Leaf p.pane) in
     replace_tab m {t with root; zoomed_pane=0; landing=Some p.pane;
                           floating=List.filter (fun f -> f.pane<>p.pane) t.floating}
@@ -859,9 +1018,11 @@ let pane_at x y =
   | Some {kind=Capsule;_} -> None
   | Some s -> Some s.id
   | None ->
+  let rects,x = match !projected_offset with None -> pane_rects,x
+    | Some offset -> strip_hit_rects,x+.float offset in
   let found = ref None in
   Hashtbl.iter (fun id (px, py, w, h) ->
-    if contains (px,py,w,h) x y then found := Some id) pane_rects;
+    if contains (px,py,w,h) x y then found := Some id) rects;
   !found
 
 let toggle_zoom m =
@@ -914,6 +1075,7 @@ let divider_path target node =
 let layout_dirty = ref false
 let resize_focused_divider dir m =
   let t = active_tab m in
+  if t.layout=Scroll then m else
   match divider_path t.focus t.root with
   | None -> m
   | Some steps ->
@@ -948,6 +1110,58 @@ let resize_focused_divider dir m =
 let session_requests = Queue.create ()
 let rec update_inner model action =
   match action with
+  | Toggle_layout ->
+    let rec finish m = function
+      | Empty | Leaf _ -> m
+      | Split (_,a,l,r) ->
+        let m = if a.closing_pane=0 then m else update_inner m (Collapse_now a.closing_pane) in
+        finish (finish m l) r in
+    let model = finish model (active_tab model).root in
+    let t = active_tab model in
+    let layout = if t.layout=Tile then Scroll else Tile in
+    if layout=Tile then begin
+      let a = t.motion.offset in a.cur <- 0.; a.target <- 0.; a.vel <- 0.; t.motion.pan_wait <- 0.
+    end;
+    replace_tab model {t with layout; zoomed_pane=0}
+  | (Peek _ | Pan_strip _) as act ->
+    let t = active_tab model in
+    if t.layout=Tile || t.zoomed_pane<>0 then model else
+    let count = List.length (columns_of t.root) and a = t.motion.offset in
+    (match act with
+     | Peek d -> scroll_to model t count (a.target +. float (d * column_width model))
+     | Pan_strip dx ->
+       a.cur <- limit_offset model count (a.cur +. dx); a.target <- a.cur; a.vel <- 0.;
+       t.motion.pan_wait <- 0.12
+     | _ -> ());
+    (* A continuous gesture is checkpointed once, at settle, not once per
+       trackpad packet. Explicit saves still see the live rounded position. *)
+    (match act with Peek _ -> layout_dirty := true | _ -> ());
+    {model with version=model.version+1}
+  | Focus_edge right ->
+    let t = active_tab model in
+    let cols = columns_of t.root in
+    if t.layout=Tile || cols=[] || t.zoomed_pane<>0 then model else
+    let w = column_width model and view = fst !(model.dimensions) in
+    let edge = int_of_float (Float.round t.motion.offset.cur) + (if right then view-1 else 0) in
+    let i = max 0 (min (List.length cols-1) (edge / w)) in
+    let stack = List.nth cols i in
+    let m = replace_tab model {t with focus=(if List.mem t.focus stack then t.focus else List.hd stack)} in
+    scroll_to m t (List.length cols) (float (i*w) +. float (w-view) /. 2.);
+    m
+  | Move_pane dir ->
+    let t = active_tab model in
+    let cols = columns_of t.root in
+    (match if t.layout=Scroll then locate t.focus cols else None with
+     | None -> model
+     | Some (c,r,stack) ->
+       let swap i j xs = let a = Array.of_list xs in
+         let tmp = a.(i) in a.(i) <- a.(j); a.(j) <- tmp; Array.to_list a in
+       let horiz = dir="left" || dir="right" in
+       let i = if horiz then c else r in
+       let j = i + (if dir="left" || dir="up" then -1 else 1) in
+       if j<0 || j >= (if horiz then List.length cols else List.length stack) then model else
+       replace_tab model {t with root=tree_of_columns (if horiz then swap i j cols
+         else map_at c (swap i j) cols)})
   | New_floating_pane -> add_float model ~detach:false
   | Float_pane -> add_float model ~detach:true
   | Dock_pane -> dock_pane model
@@ -1076,18 +1290,26 @@ let rec update_inner model action =
       | "0" -> update_inner model (Font_size font_size_default)
       | "[" -> if mods.shift then { model with active = (model.active - 1 + List.length model.tabs) mod List.length model.tabs; version = model.version + 1 } else model
       | "]" -> if mods.shift then { model with active = (model.active + 1) mod List.length model.tabs; version = model.version + 1 } else model
+      | ("left" | "right" | "up" | "down") when mods.ctrl && mods.shift &&
+          (active_tab model).layout=Scroll -> update_inner model (Move_pane name)
       | "left" when mods.ctrl && mods.shift -> update_inner model (Move_tab (-1))
       | "right" when mods.ctrl && mods.shift -> update_inner model (Move_tab 1)
       | "left" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "left")
       | "right" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "right")
       | "up" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "up")
       | "down" when mods.ctrl && mods.meta -> update_inner model (Focus_dir "down")
+      | ("left" | "right" | "up" | "down") when mods.alt && (active_tab model).layout=Scroll ->
+        (match name with "left" -> update_inner model (Peek (-1)) | "right" -> update_inner model (Peek 1)
+         | _ -> model)
       | "left" when mods.alt -> split_at_focus ~before:true true model
       | "right" when mods.alt -> split_at_focus true model
       | "up" when mods.alt -> split_at_focus ~before:true false model
       | "down" when mods.alt -> split_at_focus false model
       | _ -> model
-    end else if mods.ctrl && mods.alt &&
+    end else if mods.ctrl && mods.shift && not mods.alt && name="l" then update_inner model Toggle_layout
+    else if mods.ctrl && mods.shift && not mods.alt && (active_tab model).layout=Scroll &&
+      List.mem name ["left";"right";"up";"down"] then update_inner model (Move_pane name)
+    else if mods.ctrl && mods.alt &&
               (name = "left" || name = "right" || name = "up" || name = "down") then
       update_inner model (Resize_divider name)
     else if model.palette_open then begin
@@ -1146,6 +1368,7 @@ let rec update_inner model action =
     else if i >= 0 && i < List.length model.tabs then
       let t = List.nth model.tabs i in
       iter_tab kill_pane t;
+      forget_exits t;
       let tabs = List.filteri (fun j _ -> j <> i) model.tabs in
       let active = if model.active > i then model.active - 1 else model.active in
       { model with tabs; active; version = model.version + 1 }
@@ -1194,7 +1417,23 @@ let rec update_inner model action =
       end
     | None ->
     if pane_count t.root <= 1 && t.floating=[] then close_active_tab model
-    else begin
+    else if t.layout=Scroll then begin
+      let id = t.focus and cols = columns_of t.root in
+      let c,r,stack = Option.get (locate id cols) in
+      let single = List.length stack=1 in
+      let rt = Hashtbl.find registry id in
+      model.closed := (t.tab_id,Strip_slot (c,r,single),local_cwd rt) :: !(model.closed);
+      (* Keep only the frozen terminal grid for the exit animation. A busy
+         shell must not keep waking an undrained socket while its tab exits. *)
+      Session_client.control (Kill rt.session.id);
+      Session_client.close rt.session;
+      let cols = without_pane id cols in
+      let t = {t with root=tree_of_columns cols; exiting=(id,single)::t.exiting;
+                      zoomed_pane=0; landing=None} in
+      let focus = match cols with [] -> fallback_focus t | _ ->
+        let s = List.nth cols (min c (List.length cols-1)) in List.nth s (min r (List.length s-1)) in
+      replace_tab model {t with focus}
+    end else begin
       (* animate the close: the split collapses toward the surviving
          sibling; the tree removal happens when the spring settles *)
       match find_parent t.focus t.root with
@@ -1206,7 +1445,11 @@ let rec update_inner model action =
     end)
   | Collapse_now id ->
     if anim_debug then Printf.eprintf "collapse_now %d\n%!" id;
-    (match List.find_opt (fun t -> path_of id t.root <> None) model.tabs with
+    if List.exists (fun t -> List.mem_assoc id t.exiting) model.tabs then begin
+      Hashtbl.remove registry id;
+      {model with tabs=List.map (fun t -> {t with exiting=List.remove_assoc id t.exiting}) model.tabs;
+                  version=model.version+1}
+    end else (match List.find_opt (fun t -> path_of id t.root <> None) model.tabs with
     | None -> model
     | Some t ->
        (* Remember path, split orientation and cwd for undo-close. *)
@@ -1253,12 +1496,18 @@ let rec update_inner model action =
        ignore (spawn_pane ~font_size:model.font_size ~cwd id 80 24);
        let tx = List.nth model.tabs idx in
        let t = match placement with
+         | Strip_slot (c,r,single) ->
+           let cols = columns_of tx.root in
+           let cols = if single || c>=List.length cols then insert c [id] cols
+             else map_at c (insert r id) cols in
+           {tx with root=tree_of_columns cols}
          | Tiled (path,horizontal) -> {tx with root=insert_at path horizontal (Leaf id) tx.root}
          | Floating p ->
            let floats,layer = reserve_top tx.floating in
            {tx with floating=floats @ [{p with pane=id; layer; minimized=false}]} in
        replace_tab {model with active=idx} {t with focus=id; zoomed_pane=0; landing=None})
   | Balance ->
+    if (active_tab model).layout=Scroll then model else
     let rec reset = function
       | Leaf _ | Empty -> ()
       | Split (_, anim, a, b) -> anim.target <- 0.5; anim.closing_pane <- 0; reset a; reset b
@@ -1274,6 +1523,17 @@ let rec update_inner model action =
   | Font_size_step step -> set_font_size (model.font_size + step) model
   | Focus_dir dir ->
     let t = active_tab model in
+    let cols = if t.layout=Scroll then columns_of t.root else [] in
+    (match locate t.focus cols with
+     | Some (c,r,stack) when t.zoomed_pane=0 ->
+       let at xs i = if i<0 then None else List.nth_opt xs i in
+       let next = match dir with
+         | "up" -> at stack (r-1) | "down" -> at stack (r+1)
+         | _ -> Option.map (fun s ->
+             List.nth s ((2*r+1)*List.length s / (2*List.length stack)))
+             (at cols (c + if dir="left" then -1 else 1)) in
+       Option.fold ~none:model ~some:(fun id -> update_inner model (Focus_pane id)) next
+     | _ ->
     (match Hashtbl.find_opt pane_rects t.focus with
      | None -> model
      | Some (fx, fy, fw, fh) ->
@@ -1298,11 +1558,13 @@ let rec update_inner model action =
          end) pane_rects;
        (match !best with
         | None -> model
-        | Some (id, _) -> update_inner model (Focus_pane id)))
+        | Some (id, _) -> update_inner model (Focus_pane id))))
   | Focus_pane id ->
     let t = active_tab model in
     let t' = focus_tab t id in
-    if t.focus=t'.focus && t.floating==t'.floating then model else replace_tab model t'
+    if t.focus=t'.focus && t.floating==t'.floating then begin
+      if t.layout=Scroll && id=t.focus then begin reveal model t; layout_dirty := true end; model
+    end else replace_tab model t'
   | Dead -> model
   | Dropped _ -> model
   | Badge badge -> { model with badge }
@@ -1318,27 +1580,6 @@ let window_px = ref (900, 600)
    tab layout. *)
 let latest_model : model option ref = ref None
 
-(* Menlo's advance is ~0.6023em.  Keep the fractional pixel advance for
-   pointer/cell conversion, but pass a sensibly rounded integer advance to
-   the terminal model; at the 13px default this preserves the original
-   7.83px / 8px / 16px metrics. *)
-let font_metrics_cache = Hashtbl.create 4
-let metrics_for_font size = match Hashtbl.find_opt font_metrics_cache size with
-  | Some metrics -> metrics
-  | None ->
-    let cell_w = if font_family = "Menlo" then 0.6023 *. float_of_int size else
-      let families = String.split_on_char ',' font_families |> List.map String.trim
-                     |> List.filter ((<>) "") in
-      let f = Lui_text.create ~families ~size:(float size) () in
-      max 1. (fst (Lui_text.measure f "MMMMMMMMMM") /. 10.) in
-    let cell_h_px = size + 3 in
-    let cell_w_px = max 1 (int_of_float (Float.round cell_w)) in
-    let metrics = cell_w, cell_h_px, cell_w_px in
-    Hashtbl.add font_metrics_cache size metrics; metrics
-
-let card_margin = 4
-let card_padding = 9
-let inset = card_margin + 1 + card_padding
 let header_height = 22
 let divider_width = 2
 
@@ -1445,11 +1686,63 @@ let compute_rects ?(zoomed_pane = 0) node =
   else
     go 0 strip_height total_w total_h total_w total_h node
 
+let lerp_rect p (x,y,w,h) (tx,ty,tw,th) =
+  (* Interpolate edges, not independent extents, so adjacent cards share
+     the same pixel throughout the transition. *)
+  let lerp a b = a + int_of_float (Float.round (p *. float (b-a))) in
+  let left = lerp x tx and top = lerp y ty in
+  left,top, max 0 (lerp (x+w) (tx+tw)-left), max 0 (lerp (y+h) (ty+th)-top)
+
+let layout_tiles m t =
+  Hashtbl.clear strip_hit_rects;
+  projected_offset := None;
+  let transition = t.motion.transition in
+  let strip = t.layout=Scroll && t.zoomed_pane=0 in
+  if strip then begin
+    let metrics = Some (fst !(m.dimensions),column_width m) in
+    if t.motion.metrics<>None && t.motion.metrics<>metrics then reveal m t;
+    t.motion.metrics <- metrics
+  end;
+  if not strip then compute_rects ~zoomed_pane:t.zoomed_pane t.root else begin
+    Hashtbl.clear pane_rects; Hashtbl.clear pane_sizes; divider_lanes := []
+  end;
+  if strip || (transition<>None && t.zoomed_pane=0) then begin
+    let cols = if strip then columns_of t.root else [] in
+    let offset = if strip then int_of_float (Float.round (Float.max 0. t.motion.offset.cur)) else 0 in
+    projected_offset := Some offset;
+    divider_lanes := [];
+    let paint id fallback target hit =
+      let x,y,w,h as frame = match transition with
+        | None -> target
+        | Some tr ->
+          let src = Option.value ~default:fallback (Hashtbl.find_opt tr.source id) in
+          lerp_rect (Float.max 0. (Float.min 1. tr.progress.cur)) src target in
+      Hashtbl.replace pane_rects id (x-offset,y,w,h);
+      if hit then Hashtbl.replace strip_hit_rects id frame in
+    if strip then begin
+      let width = column_width m and height = max 0 (snd !(m.dimensions)-strip_height) in
+      List.iteri (fun c stack ->
+        let n = List.length stack in
+        List.iteri (fun r id ->
+          let x = c*width and y = strip_height + height*r/n in
+          let h = height*(r+1)/n - height*r/n in
+          Hashtbl.replace pane_sizes id (width,h);
+          let start = if n=1 then x,y,0,h else x,y,width,0 in
+          paint id start (x,y,width,h) (Some id<>t.landing)) stack) cols
+    end else
+      iter_panes (fun id -> Option.iter (fun rect -> paint id rect rect true)
+                  (Hashtbl.find_opt pane_rects id)) t.root;
+    Option.iter (fun tr -> List.iter (fun (id,column) ->
+      Option.iter (fun ((x,y,w,h) as src) ->
+        paint id src (if column then x,y,0,h else x,y,w,0) false)
+        (Hashtbl.find_opt tr.source id)) t.exiting) transition
+  end
+
 let activate m =
   window_px := !(m.dimensions);
   presented_find_rect := None;
   let t = active_tab m in
-  compute_rects ~zoomed_pane:t.zoomed_pane t.root;
+  layout_tiles m t;
   let ww,wh = !window_px in
   let top = top_layer t.floating and slot = ref 0 in
   let count = List.fold_left (fun n p -> if p.minimized then n+1 else n) 0 t.floating in
@@ -1524,7 +1817,8 @@ let animating m =
         | Split (_, anim, a, b) ->
           anim.cur <> anim.target || anim.vel <> 0.0 || go a || go b
       in
-      go t.root) m.tabs
+      t.motion.transition<>None || t.motion.pan_wait>0. ||
+      t.motion.offset.cur<>t.motion.offset.target || t.motion.offset.vel<>0. || go t.root) m.tabs
 
 (* critically-damped-ish spring: response ~0.28s, damping 0.8 — the
    mlrex motion signature. Stepped at the frame rate the driver already
@@ -1558,6 +1852,7 @@ let spring_tick dt anim collapse =
 let step_animations m ~dt =
   let slowmo = match Option.bind (Sys.getenv_opt "MLREX_SLOWMO") float_of_string_opt with
     | Some n when Float.is_finite n && n > 0. -> n | _ -> 1. in
+  let elapsed = dt in
   let dt = dt /. slowmo in
   let dirty = ref false in
   let collapsed = ref [] in
@@ -1569,7 +1864,30 @@ let step_animations m ~dt =
       if spring_tick dt anim (fun pane -> collapsed := pane :: !collapsed) then dirty := true;
       go a; go b
   in
-  List.iter (fun (t : tab) -> go t.root) m.tabs;
+  List.iter (fun (t : tab) ->
+    go t.root;
+    let motion = t.motion in
+    if motion.pan_wait>0. then begin
+      motion.pan_wait <- max 0. (motion.pan_wait -. elapsed);
+      if motion.pan_wait=0. then begin
+        scroll_to m t (List.length (columns_of t.root)) (boundary m motion.offset.cur);
+        layout_dirty := true
+      end
+    end;
+    let a = motion.offset in
+    let before = a.cur -. a.target in
+    if spring_tick dt a ignore then begin
+      dirty := true;
+      (* A scroll ends at the requested edge rather than exposing a sliver
+         of empty strip on the spring's first overshoot. *)
+      if before *. (a.cur -. a.target) <= 0. then (a.cur <- a.target; a.vel <- 0.)
+    end;
+    Option.iter (fun tr ->
+      ignore (spring_tick dt tr.progress ignore); dirty := true;
+      if tr.progress.cur=tr.progress.target && tr.progress.vel=0. then begin
+        motion.transition <- None;
+        List.iter (fun (id,_) -> collapsed := id :: !collapsed) t.exiting
+      end) motion.transition) m.tabs;
   !dirty, !collapsed
 
 let rec pane_exists id = function
@@ -1885,6 +2203,7 @@ let pill_start = 74
 let pill_gap = 4
 let close_width = 21
 let plus_width = 30
+let layout_width = 42
 let page_button_width = 20
 
 type pill = { index : int; left : int; width : int; label : string; activity : bool }
@@ -1897,7 +2216,7 @@ let measure_cache = Lui_text.Cache.create 128
    pixel per pill. Once even minimum widths won't fit, page the strip. *)
 let tab_strip m =
   let n = List.length m.tabs in
-  let budget = max 0 (fst !window_px - pill_start - plus_width - 4) in
+  let budget = max 0 (fst !window_px - pill_start - plus_width - layout_width - 4) in
   let min_w = 64 in
   let capacity = max 1 ((budget - 2 * page_button_width) / (min_w + pill_gap)) in
   let overflow = n * (min_w + pill_gap) > budget in
@@ -1993,14 +2312,17 @@ let find_hit x y =
 let win_wheel dx dy mods =
   let x, y = !mouse_xy in
   if find_hit x y <> None || Option.exists (fun m -> m.menu <> None || m.palette_open) !latest_model then [] else
-  with_pane x y (fun pid rt ->
+  let pan = dx<>0. && y>=float strip_height && surface_at x y=None &&
+    Option.exists (fun m -> let t=active_tab m in t.layout=Scroll && t.zoomed_pane=0) !latest_model in
+  let horizontal = if pan then 0. else dx in
+  let terminal = with_pane x y (fun pid rt ->
     match cell_at_pixel pid rt x y with
     | None -> []
     | Some _ ->
       let rows, rem = wheel_steps rt.wheel_remainder dy in
       rt.wheel_remainder <- rem;
       if reporting rt mods then begin
-        let horizontal, rem = wheel_steps rt.wheel_x_remainder dx in
+        let horizontal, rem = wheel_steps rt.wheel_x_remainder horizontal in
         rt.wheel_x_remainder <- rem;
         for _ = 1 to abs rows do report_mouse pid rt x y mods 0 (if rows > 0 then 4 else 5) done;
         for _ = 1 to abs horizontal do report_mouse pid rt x y mods 0 (if horizontal > 0 then 7 else 6) done;
@@ -2009,7 +2331,8 @@ let win_wheel dx dy mods =
         (* SDL wheel-up is positive; Ghostty deltas increase toward newer rows. *)
         Mlterm.scroll_delta rt.term (-rows);
         [Pumped 1]
-      end else [])
+      end else []) in
+  if pan then Pan_strip (dx *. 48.) :: terminal else terminal
 
 let pill_at strip x y =
   if y < 4. || y >= strip_h -. 4. then None else
@@ -2021,11 +2344,15 @@ let over_plus strip x =
   let dx = int_of_float x - strip.after - paging_width strip in
   dx >= 0 && dx < plus_width
 
+let over_layout strip x =
+  let left = strip.after + paging_width strip + plus_width in
+  x >= float left && x < float (left+layout_width)
+
 let strip_hover strip x y =
   if y < 0. || y >= strip_h then -1, `None else
   match pill_at strip x y with
   | Some p -> p.index, (if over_close p x then `Close else `None)
-  | None -> -1, (if over_plus strip x then `Plus else `None)
+  | None -> -1, (if over_plus strip x then `Plus else if over_layout strip x then `Layout else `None)
 
 (* what is currently being dragged at window level *)
 type win_drag =
@@ -2122,6 +2449,7 @@ let strip_press x y =
       | Some (prev, next) -> [Select_tab (if dx < page_button_width then prev else next)]
       | None -> []
     end else if over_plus strip x then [ New_tab ]
+    else if over_layout strip x then [Toggle_layout]
     else begin
       let mx, my = Mlwin.mouse_screen () in
       let fx, fy, _, _ = Mlwin.frame () in
@@ -2212,7 +2540,7 @@ let win_mouse_move x y ~mods =
   hover_capsule := capsule; hover_header := pid; hover_control := control; hover_lane := anim;
   let shape = match lane with
     | Some d -> if d.div_horiz then "resize-x" else "resize-y"
-    | None when control >= 0 || capsule >= 0 -> "hand"
+    | None when control >= 0 || capsule >= 0 || (y<strip_h && over_layout (current_strip ()) x) -> "hand"
     | None when y < strip_h || pid >= 0 -> "arrow"
     | None ->
       (match pane_at x y with
@@ -2434,7 +2762,7 @@ let rec node_view send ~font_size ~find ~marked ~landing ~w ~h focus_id = functi
     else column ~grow:1. [va; divider; vb]
 
 (* Tab strip: a row of tab buttons. *)
-let strip_view m _send : t =
+let strip_view m send : t =
   let strip = tab_strip m in
   (* Adding, closing or renaming a tab can move the plus and close slots
      underneath a stationary pointer. Hit-test the layout being drawn. *)
@@ -2460,18 +2788,27 @@ let strip_view m _send : t =
   let btn width value = text ~value ~width ~text_alignment:`center ~foreground:(muted ())
     ~font_size:"15" ~white_space:`nowrap [] in
   let paging = if strip.page = None then [] else [btn page_button_width "‹"; btn page_button_width "›"] in
-  let used = strip.after + List.length paging * page_button_width + plus_width in
+  let used = strip.after + List.length paging * page_button_width + plus_width + layout_width in
+  let label = layout_name (active_tab m).layout in
+  let layout = button ~accessibility_identifier:"layout-indicator" ~width:layout_width ~height:22
+    ~label:("Toggle layout: "^label) ~text:(if (active_tab m).layout=Tile then "Tiled" else "Strip")
+    ~tooltip:"Toggle Layout (Ctrl-Shift-L)" ~padding:0 ~foreground:(if action=`Layout then chrome_fg () else muted ())
+    ~background:(if action=`Layout then control_hover_bg () else "#00000000")
+    ~on_press:(fun () -> ignore (send Toggle_layout)) [] in
   let badge = if (active_tab m).zoomed_pane <> 0 && used + 50 < fst !window_px then
     [row ~grow:1. []; text ~value:"ZOOM" ~foreground:"#7f8cff" ~font_size:"10" ~width:45 []] else [] in
   row ~height:strip_height ~cross:`center ~shrink:0. ~padding_horizontal:4
     (row ~width:(pill_start - 4) [] :: tabs @ paging @
-      [chrome_control ~width:plus_width ~hover:(action = `Plus) `Plus] @ badge)
+      [chrome_control ~width:plus_width ~hover:(action = `Plus) `Plus; layout] @ badge)
 
 let palette_view m send : t list =
   if not m.palette_open then []
   else
     let matches = if m.palette_rename then [] else List.filter (fun c -> fuzzy_match m.palette_query c.cmd_name) commands in
     let rows = List.mapi (fun i c ->
+      let hint = if (active_tab m).layout=Scroll &&
+        List.mem c.cmd_tag ["splitleft";"splitup";"movetableft";"movetabright"]
+        then "" else c.cmd_hint in
       row ~accessibility_identifier:("palette-" ^ c.cmd_tag)
         ~height:30 ~shrink:0. ~cross:`center ~gap:8 ~padding_horizontal:12
         ~background:(if i = 0 then accent_bg () else "#00000000")
@@ -2479,7 +2816,7 @@ let palette_view m send : t list =
         ~on_pointer_down:(fun _ -> ignore (send (Palette_run c.cmd_tag)))
         [ text ~value:c.cmd_name ~foreground:(chrome_fg ()) ~font_size:"13"
             ~grow:1. ~min_width:0 ~white_space:`nowrap ~truncate:true [];
-          text ~value:c.cmd_hint ~foreground:(subtle ()) ~font_size:"11" ~white_space:`nowrap [] ])
+          text ~value:hint ~foreground:(subtle ()) ~font_size:"11" ~white_space:`nowrap [] ])
       matches
     in
     let w, h = !(m.dimensions) in
@@ -2556,6 +2893,20 @@ let surface_view m send ~marked s =
   overlay_child ~x:(float x) ~y:(float (y-strip_height)) ~layer:s.z
     ~clamp_to_overlay:(s.kind=Capsule) ?motion child
 
+(* Only mount cards intersecting the viewport. Offscreen PTYs keep their
+   final grid size and keep draining normally; panning never reflows them. *)
+let positioned_tiles m send t marked =
+  let cards = ref [] and width = fst !(m.dimensions) in
+  let card id = match Hashtbl.find_opt pane_rects id with
+    | Some (x,y,w,h) when Some id<>t.landing && w>0 && h>0 && x<width && x+w>0 ->
+      cards := overlay_child ~x:(float x) ~y:(float (y-strip_height)) ~clamp_to_overlay:false
+        (column ~key:("tile-"^string_of_int id) ~width:w ~height:h
+           [pane_view send ~font_size:m.font_size ~find:m.find ~marked id (t.focus=id)]
+         |> clip_overflow) :: !cards
+    | _ -> () in
+  iter_panes card t.root; List.iter (fun (id,_) -> card id) t.exiting;
+  overlay ~grow:1. (column ~grow:1. [] :: List.rev !cards) |> clip_overflow
+
 let view _ctx model_s send : t =
   column ~grow:1.
     [ reactive
@@ -2569,6 +2920,7 @@ let view _ctx model_s send : t =
            let content =
              if t.zoomed_pane <> 0 && pane_exists t.zoomed_pane t.root then
                pane_view send ~font_size:m.font_size ~find:m.find ~marked ~zoomed:true t.zoomed_pane (t.focus=t.zoomed_pane)
+             else if t.layout=Scroll || t.motion.transition<>None then positioned_tiles m send t marked
              else
                node_view send ~font_size:m.font_size ~find:m.find ~marked ~landing:t.landing
                  ~w ~h:(max 0 (h - strip_height)) t.focus t.root
@@ -2587,10 +2939,32 @@ let view _ctx model_s send : t =
 
 let update model action =
   activate model;
+  let previous_offset = Option.value ~default:0 !projected_offset in
   let m = update_inner model action in
   if m.tabs != model.tabs || m.active <> model.active then layout_dirty := true;
+  let old = active_tab model and t = active_tab m in
+  (* Capture exactly what was painted, including an interrupted transition.
+     Scroll snapshots are in strip coordinates, so viewport and structural
+     motion compose rather than fighting over the x position of each card. *)
+  let needs_transition old = old.layout<>t.layout || (t.layout=Scroll && old.root!=t.root) in
+  let previous = if old.tab_id=t.tab_id then
+    (if needs_transition old then Some (old,previous_offset) else None)
+    else List.find_mapi (fun i old ->
+      if old.tab_id=t.tab_id && needs_transition old then begin
+        (* Undo may reactivate a different tab. Its geometry, not the tab
+           that issued Undo, supplies the insertion's starting frame. *)
+        activate {model with active=i};
+        Some (old,Option.value ~default:0 !projected_offset)
+      end else None) model.tabs in
+  Option.iter (fun (old,previous_offset) ->
+    let source = Hashtbl.create (Hashtbl.length pane_rects) in
+    let offset = if t.layout=Scroll && t.zoomed_pane=0 then previous_offset else 0 in
+    let save id = Option.iter (fun (x,y,w,h) -> Hashtbl.replace source id (x+offset,y,w,h))
+      (Hashtbl.find_opt pane_rects id) in
+    iter_panes save old.root; List.iter (fun (id,_) -> save id) old.exiting;
+    let progress = spring 0. in progress.target <- 1.;
+    t.motion.transition <- Some {source;progress}) previous;
   activate m;
-  let t = active_tab m in
   sync_sizes ();
   let m = match m.find with
     | Some f when t.focus <> f.owner || m.palette_open -> {m with find=None}

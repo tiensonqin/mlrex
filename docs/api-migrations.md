@@ -1,5 +1,74 @@
 # Terminal and pane input changes
 
+## Scrolling pane layout
+
+**Toggle Layout** (⌃⇧L, palette, or the **Tiled / Strip** button after **+**)
+switches the active tab between the original split tree and a horizontal
+strip of fixed-width columns. It moves the existing terminals: shell
+processes, histories and floating overlays stay attached. In an existing
+tree, left/right branches become adjacent columns; upper/lower branches
+stack at the same column origin. Toggling back without editing preserves
+the tree and its divider ratios. After a strip edit the tiled counterpart
+of the new arrangement uses balanced columns and stacks.
+
+* **Split Right / Left** inserts a column on that side of the focused
+  column. **Split Down / Up** inserts a pane below/above the focused pane
+  in its stack. ⌘D and ⇧⌘D still split right and down. Use the palette for
+  left/up splits: in scrolling mode ⌥⌘←/→ peeks by one column **without
+  changing focus**, and ⌥⌘↑/↓ is reserved. Tiled shortcuts are unchanged.
+* **Move Pane** with ⌃⇧ plus an arrow (also ⌃⇧⌘ plus an arrow in the strip):
+  left/right swaps the entire column, up/down swaps neighbors in one stack.
+  The pre-strip app had move-*tab*, not move-*pane*, commands: this
+  accepts both their advertised and actual modifier combinations in the strip.
+  Existing **Move Tab Left / Right** palette commands and tab dragging
+  always reorder tabs. There is no draggable strip divider.
+* ⌃⌘ plus an arrow focuses a neighboring column or stack member. Focus
+  reveals only the clipped edge of the column; an oversized column shows
+  the nearest slice that fits. **Focus Leftmost Column / Focus Rightmost
+  Column** select the corresponding *visible* column (including a sliver)
+  and center it as far as the strip ends permit.
+* Horizontal wheel/trackpad motion over the strip pans it live (48 logical
+  points per SDL notch). After 120 ms without horizontal input the viewport
+  springs to the nearest column boundary, clamped at either end. Vertical
+  deltas retain the hovered terminal's scrollback/mouse-report behavior.
+  Floats remain above the strip and keep both axes of terminal input.
+  A zoomed tile fills the window; unzoom to pan the strip.
+* A column insertion, close or mode switch moves the panes on the frame
+  spring clock; panning alone does not resize a PTY. **Undo Close** restores
+  the column/stack slot with a fresh shell in the remembered directory,
+  not the killed process. Last-pane tab close keeps its existing behavior.
+
+**Configuration:** `default_layout` defaults to `"tiled"`; set it to
+`"scrolling"` for new tabs. `scroll_column_width` defaults to `0` (auto);
+see [config.md](config.md) for units, limits and the auto-width formula.
+Neither setting changes the identities of restored panes.
+
+**Session migration:** no daemon or protocol update is required. The
+additive tab fields keep the version-1/2 `tree` as a complete fallback;
+an older reader can open the same panes tiled, but won't preserve strip
+settings on its next save. Missing `layout_mode` means `"tiled"` even if
+the new-tab default is scrolling. A scrolling tab also has `columns`
+(nonempty top-to-bottom stacks ordered left to right; `[]` if all panes
+float) and `viewport_offset` in logical pixels, rounded to a column
+boundary. Restore clamps it to the current strip extent. `columns` must
+reference every tree leaf exactly once and no floating pane.
+
+For example, to use a strip for the existing version-1 `Build` example,
+leave `tree`, `focus`, and session IDs untouched and add these tab fields:
+
+```json
+{ "layout_mode": "scrolling", "columns": [[1], [2]], "viewport_offset": 0 }
+```
+
+**Automation:** `layout` dispatches Toggle Layout; `ctrl-shift-l`,
+`focus:left`, `move-pane:down`, `peek:right` and `wheel:DX:DY` exercise
+the keyboard/window router. The original `wheel:DY` still works.
+`inspect` adds mode, current and target viewport offsets, width and
+column/stack IDs. Only visible cards have mounted `pane-ID-grid`
+rectangles; offscreen terminals are still running. For example run
+`MLREX_SCRIPT=layout,split,split,focus:left,inspect` in headless mode,
+or `python3 test/test_scrolling.py` for the isolated regression suite.
+
 ## Split animation and idle windows
 
 New splits grow in from the requested edge. The pane viewport follows the

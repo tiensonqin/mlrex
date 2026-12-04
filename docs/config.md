@@ -9,6 +9,8 @@ file. All keys are optional; without a file, mlrex uses the defaults below.
   "font_family": "Menlo",
   "font_size": 15,
   "scrollback_lines": 10000,
+  "default_layout": "scrolling",
+  "scroll_column_width": 0,
   "theme": "light"
 }
 ```
@@ -18,6 +20,8 @@ file. All keys are optional; without a file, mlrex uses the defaults below.
 | `font_family` | `"Menlo"` | An installed terminal font family. Use a monospaced font so glyphs fit the cell grid. Menlo is the fallback. |
 | `font_size` | `13` | Integer terminal font size in logical pixels, clamped to 8–32. The window's font-size shortcuts still work; they do not rewrite this setting. |
 | `scrollback_lines` | Unset (Ghostty's native budget) | Nonnegative integer target for **physical rows per pane**, including wrapped rows. Ghostty prunes complete pages, not individual rows: more history than the target, even at zero, can remain. Ghostty's byte budget also applies. |
+| `default_layout` | `"tiled"` | `"tiled"` or `"scrolling"` for new tabs, including a new window's first tab. Restored tabs use their saved mode; a legacy session without a mode is tiled. |
+| `scroll_column_width` | `0` | Uniform strip column width in logical pixels. `0` (auto) uses the greater of 80 text cells plus pane insets and one third of the current window width. A positive integer selects a fixed width (up to 16384, the session geometry limit). Invalid or negative values use auto. |
 | `theme` | `"dark"` | `"light"` or `"dark"` for window chrome and default terminal foreground/background. Explicit terminal palette/RGB colors are not inverted. |
 | `resume_policy` | `"off"` | `"verify-mac-only"` opts in to executing [authenticated OSC 7577 program reports](osc7577.md) without confirmation on **cold** pane restoration. Unrecognized values disable it. Read at **session server startup**, not on GUI reattachment. |
 
@@ -25,6 +29,13 @@ file. All keys are optional; without a file, mlrex uses the defaults below.
 and saves just `theme`, preserving the other JSON fields. Unknown settings
 are ignored. An unreadable file produces a diagnostic on stderr; mlrex
 continues with defaults.
+
+Click **Tiled / Strip** beside the tab strip's **+**, or press **Ctrl-Shift-L**,
+to change just the current tab. For example, with a 720-point window and
+`"scroll_column_width": 300`, opening a third column keeps all three at 300
+points; focusing it pans the viewport 180 points, not a whole column.
+See [Scrolling pane layout](api-migrations.md#scrolling-pane-layout) for shortcuts
+and session compatibility.
 
 ## Session and file locations
 

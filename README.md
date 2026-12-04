@@ -5,6 +5,11 @@ self-drawn native backend — tabs, split panes, and draggable floating terminal
 Press ⌥⌘Return to float or dock a pane, and ⌥⌘M to minimize a floating pane.
 Click its capsule to restore it. See [Floating panes](docs/api-migrations.md#floating-panes).
 
+Press ⌃⇧L or click **Tiled / Strip** to switch the current tab to a
+[scrolling column layout](docs/api-migrations.md#scrolling-pane-layout).
+Split right for another column, split down to stack, or use ⌥⌘←/→ to peek
+without moving keyboard focus.
+
 Quit or close a window without stopping its shells. On relaunch, mlrex
 reattaches to the same processes and replays their terminal output. Use
 **Kill Session Server** in the command palette to end all sessions.
