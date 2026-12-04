@@ -881,8 +881,8 @@ let handle_sdl_event e =
         | Input.Button_up (_, _, _, _) ->
           if Terminal_app.sel_release_window () then
             ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
-        | Input.Button_down (bx, by, _, _, _) ->
-          if Terminal_app.sel_press_window bx by then
+        | Input.Button_down (bx, by, _, clicks, _) ->
+          if Terminal_app.sel_press_window ~clicks bx by then
             ignore (Lui_app.send s.driver.app (Terminal_app.Pumped 1))
         | Input.Move (mx, my) ->
           Terminal_app.mouse_xy := (mx, my);

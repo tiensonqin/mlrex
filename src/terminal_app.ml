@@ -926,7 +926,31 @@ let sel_drag_window x y =
 (* selection is tracked purely in OCaml: press remembers the anchor cell,
    drag extends the focus cell. (the ghostty selection-gesture FFI proved
    unstable — double/triple-click semantics can revisit it later) *)
-let sel_press_window x y =
+let word_at cells col =
+  let n = Array.length cells in
+  if n = 0 || col >= n then (col, col)
+  else
+    let is_word c = match c.Mlterm.text with
+      | "" | " " -> false
+      | t -> not (String.length t = 1 && (let ch = t.[0] in ch = ' ')) in
+    let cls c = match c.Mlterm.text with
+      | " " | "" -> 0
+      | t when String.length t = 1 ->
+        let ch = t.[0] in
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch = '_' then 1
+        else 2
+      | _ -> 1 in
+    let k = cls cells.(col) in
+    if k = 0 then (col, col)
+    else begin
+      let lo = ref col and hi = ref col in
+      while !lo > 0 && cls cells.(!lo - 1) = k do decr lo done;
+      while !hi < n - 1 && cls cells.(!hi + 1) = k do incr hi done;
+      ignore is_word;
+      (!lo, !hi)
+    end
+
+let sel_press_window ?(clicks = 1) x y =
   match pane_at x y with
   | None -> false
   | Some pid ->
@@ -935,8 +959,20 @@ let sel_press_window x y =
        (match cell_at_pixel pid x y with
         | Some (col, row) ->
           sel_active_pane := pid;
-          sel_anchor := (col, row);
-          rt.sel <- None;
+          if clicks >= 3 then begin
+            (* triple click: whole line *)
+            let cols, _ = Mlterm.size rt.term in
+            sel_anchor := (0, row);
+            rt.sel <- Some (0, row, cols - 1, row)
+          end else if clicks = 2 then begin
+            let cells = Mlterm.row rt.term row in
+            let lo, hi = word_at cells col in
+            sel_anchor := (lo, row);
+            rt.sel <- Some (norm_sel (lo, row, hi, row))
+          end else begin
+            sel_anchor := (col, row);
+            rt.sel <- None
+          end;
           true
         | None -> false)
      | None -> false)
