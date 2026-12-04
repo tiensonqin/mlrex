@@ -12,8 +12,8 @@
    window's drawable size, recomputes the backing scale and marks the
    surface dirty so the next frame re-lays out.
 
-   Flags: --restore --width N --height N --headless N --windows N
-   --drop-file PATH. *)
+   Flags: --server, or --restore --width N --height N --headless N
+   --windows N --drop-file PATH. *)
 
 open Lui_window
 
@@ -315,14 +315,22 @@ let models () =
   List.rev !ms
 
 let autosave = ref Terminal_app.files_enabled
+let detached_windows = ref []
+let explicit_snapshot = ref None
 let save_windows () =
   let focused = Multi.focused windows in
   let i = ref 0 and focus = ref 0 in
   Multi.iter windows (fun s -> if s.Multi.id = focused then focus := !i; incr i);
-  Terminal_app.Session.save (models ()) !focus
+  Terminal_app.Session.save ~detached:(List.rev_map fst !detached_windows) (models ()) !focus
 let auto_save () = if !autosave then ignore (save_windows ())
 let request_close id =
-  if Multi.count windows = 1 then auto_save ();
+  if Multi.count windows = 1 then auto_save ()
+  else Option.iter (fun (s:surf) ->
+    let open Terminal_app in
+    let m = Lui_app.model s.driver.app and ids = ref [] in
+    List.iter (iter_tab (fun id -> ids := (Hashtbl.find registry id).session.id :: !ids)) m.tabs;
+    detached_windows := (Session.encode_window m,!ids) :: !detached_windows)
+    (Multi.find windows id);
   close_window id;
   if Multi.count windows > 0 then auto_save ()
 
@@ -874,15 +882,29 @@ let service_session_requests () =
   let open Terminal_app in
   while not (Queue.is_empty session_requests) do
     match Queue.take session_requests with
-    | Save_session when files_enabled -> if save_windows () then autosave := true
+    | Save_session when files_enabled -> if save_windows () then begin
+        autosave := true; explicit_snapshot := Session.load ()
+      end
     | Restore_session when files_enabled ->
       Option.iter (fun (focus,ms) ->
         let old = ref [] in Multi.iter windows (fun s -> old := s.Multi.id :: !old);
+        (* Discard shells explicitly removed by Restore, but never kill an
+           existing shell that a replacement pane has just reattached to. *)
+        let keep = Hashtbl.create 16 in
+        let each_pane ms f = List.iter (fun m -> List.iter (iter_tab (fun id ->
+          f (Hashtbl.find registry id).session.id)) m.tabs) ms in
+        each_pane ms (fun sid -> Hashtbl.replace keep sid ());
+        let discard sid = if not (Hashtbl.mem keep sid) then Session_client.control (Kill sid) in
+        each_pane (models ()) discard;
+        List.iter (fun (_,ids) -> List.iter discard ids) !detached_windows;
+        detached_windows := [];
         show_models ~focus ms;
         List.iter close_window !old;
         autosave := true;
+        auto_save ();
         cancel_drag ();
-        if not !headless then Mlwin.unify ()) (restore_models ())
+        if not !headless then Mlwin.unify ())
+        (match !explicit_snapshot with None -> restore_models () | Some s -> Session.materialize s)
     | _ -> ()
   done
 
@@ -907,6 +929,7 @@ let handle_window_event e =
      | Resized ->
        Multi.apply_logical_size s ~w ~h;
        (Lui_app.model s.driver.app).dimensions := (w,h);
+       Terminal_app.layout_dirty := true;
        ignore (Lui_app.send s.driver.app Terminal_app.Tick);
        apply_actions s (Multi.dispatch s (Input.Resize (w, h)))
      | Pixel_size_changed | Display_scale_changed | Display_changed | Moved -> refresh_scale s
@@ -915,7 +938,7 @@ let handle_window_event e =
      | Minimized -> Frame.set_visibility s.driver.sched Frame.Minimized
      | Shown | Restored -> Frame.set_visibility s.driver.sched Frame.Shown
      | Exposed -> Frame.request_frame s.driver.sched
-     | Focus_gained -> Multi.set_focused windows id
+     | Focus_gained -> Multi.set_focused windows id; Terminal_app.layout_dirty := true
      | Focus_lost ->
        Terminal_app.cancel_drag ();
        if Multi.focused windows = id then Multi.clear_focus windows
@@ -1094,6 +1117,7 @@ let () =
          let dw, dh = drawable s in
          if dw <> s.Multi.drawable_w || dh <> s.Multi.drawable_h then begin
            (Lui_app.model s.driver.app).dimensions := (w,h);
+           Terminal_app.layout_dirty := true;
            ignore (Lui_app.send s.driver.app Terminal_app.Tick);
            Multi.apply_logical_size s ~w ~h;
            apply_actions s (Multi.dispatch s (Input.Resize (w, h)));
@@ -1142,15 +1166,23 @@ let setup_shell () =
 
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
+  (match args with ["--resume-exec";file] ->
+     (try Session_server.Resume.exec_once file with _ ->
+       (* Never display argv or a diagnostic containing unescaped record data. *)
+       prerr_endline "mlrex: could not resume program"; exit 126)
+   | _ -> ());
+  if args = ["--server"] then (Session_server.run ~init_shell:Terminal_app.ensure_shell_integration (); exit 0);
+  Sys.set_signal Sys.sigpipe Signal_ignore;
   match parse_args (List.filter ((<>) "--restore") args) with
   | Error msg ->
-    warn "%s\nusage: mlrex [--restore] [--width N] [--height N] [--headless N] [--windows N] [--drop-file PATH]"
+    warn "%s\nusage: mlrex --server\n   or: mlrex [--restore] [--width N] [--height N] [--headless N] [--windows N] [--drop-file PATH]"
       msg;
     exit 2
   | Ok c ->
   cfg := c;
   Terminal_app.window_px := (c.width, c.height);
   headless := Option.is_some c.headless_frames;
+  if not Terminal_app.files_enabled then Session_client.isolate_headless ();
   if !headless then begin
     Unix.putenv "SDL_VIDEODRIVER" "dummy";
     let clipboard = ref None in
@@ -1195,6 +1227,9 @@ let () =
      then autosave := false;
      show_models (List.init c.windows (fun _ ->
        let m = Terminal_app.initial () in m.dimensions := c.width,c.height; m)));
+  (* A forced client exit runs no OCaml shutdown hooks. Publish the stable
+     IDs before accepting input and again after each structural edit. *)
+  auto_save ();
   if not !headless then setup_shell ();
   let script = Sys.getenv_opt "MLREX_SCRIPT" |> Option.fold ~none:[||]
     ~some:(fun s -> Array.of_list (String.split_on_char ',' s)) in
@@ -1303,6 +1338,9 @@ let () =
                ~clock_delay_ms:(Lui_clock.next_delay (Lui_app.clock s.driver.app))
                ~host_wants_frame:false
                ~now_ms));
+    if !(Terminal_app.layout_dirty) then begin
+      Terminal_app.layout_dirty := false; auto_save ()
+    end;
     incr iter_no;
     if !iter_no = 2 && not !headless then Mlwin.unify ();
     (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
@@ -1315,6 +1353,7 @@ let () =
     (* heartbeat: the terminal always ticks — cursor blink, shell output
        in unfocused tabs, and test injection all need a bounded wait *)
     wait_ms := Float.min !wait_ms 250.;
+    if pumped > 0 then wait_ms := Float.min !wait_ms 16.;
     (* keep the loop turning while scripted test actions remain *)
     if Array.length script > 0 && (!iter_no - 10) / script_step < Array.length script
     then wait_ms := Float.min !wait_ms 100.;

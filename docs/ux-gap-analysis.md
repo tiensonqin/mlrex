@@ -9,6 +9,8 @@ This is the original audit. For the implemented Wave 2/3 behaviors, including
 current shortcuts, geometry and regression checks, see [API migrations](api-migrations.md).
 The floating-pane gap in this historical audit is now implemented; see
 [Floating panes](api-migrations.md#floating-panes) for the v1 scope.
+The persistent-process gap is also implemented: see
+[Live session server](api-migrations.md#live-session-server) for lifecycle and replay limits.
 
 Legend: **[lui]** = framework-layer capability to build into lui ·
 **[app]** = mlrex application-layer work · **[bug]** = defect, not a feature gap

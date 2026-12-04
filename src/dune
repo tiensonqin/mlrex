@@ -1,6 +1,6 @@
 (executable
  (name main)
- (modules main lui_window_text demo_app terminal_app mlwin)
+ (modules main lui_window_text demo_app terminal_app mlwin session_wire session_server session_client)
  (libraries
   lui.window
     lui

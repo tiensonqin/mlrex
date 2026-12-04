@@ -1,5 +1,100 @@
 # Terminal and pane input changes
 
+## OSC 7577: opt-in cold program resume
+
+No migration is required for existing installations, session JSON, or v1
+socket clients. The daemon strips live OSC 7577 sequences (including
+invalid reports) before its replay ring; other VT output is unchanged.
+`resume_policy` defaults to `"off"`. To opt in, set it to
+`"verify-mac-only"` in `config.json` and restart the **session server**.
+This starts new PTYs with a private `OSC7577_TOKEN`, never the token from
+mlrex's parent. A saved command can execute once when that pane needs a
+new shell, **not** on ordinary reattach. For example, a program that
+supports OSC 7577 should detect the environment variable and sign its
+argv report rather than sending a command to the shell prompt. See
+[OSC 7577](osc7577.md) for exact checks, storage, lifecycle and a sender.
+
+Zsh integration now forwards `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin`
+and `.zlogout` from the user's `ZDOTDIR` (or `HOME`) so a restored
+foreground job can use login configuration and prompt hooks. User files
+are sourced on the pane PTY, not evaluated by a background helper.
+
+## Live session server
+
+**Quit and window close now detach, not kill.** On macOS the GUI starts a
+detached copy of the same executable, `main.exe --server`. It owns the PTYs,
+keeps reading them with no GUI, and serializes access to
+`${MLREX_HOME:-$HOME/.mlrex}/server.sock`. You can also run `--server`
+directly (no window; runs until shutdown). The socket is mode 0600 and
+both ends check the kernel peer UID. Don't remove the socket/lock of a
+running server. There is no network listener or password.
+
+* A relaunch reattaches to the **same processes**, including foreground
+  programs. Replay feeds the latest 10 MiB of display bytes per shell, in
+  order, through a fresh Ghostty terminal at the current size before live
+  output. This reconstructs colors, cursor, alternate screen and retained
+  history; it is **not** a serialized screen snapshot. Output older than
+  the byte cap, modes set only in that lost prefix, and exact reflow across
+  historical resizes cannot be guaranteed. Selection, viewport position
+  and Find state are local. Replay doesn't repeat desktop notifications.
+* Explicitly closing a **pane/tab** still kills its shells. Undo Close is
+  still a fresh shell. A naturally exited shell keeps its last output and
+  exit overlay until explicitly closed. Socket loss leaves the existing
+  display with the same exit overlay, not a silently respawned process.
+  **Kill Session Server** in the palette terminates all server shells and
+  discards the in-memory rings. Missing sessions start fresh shells in
+  their saved directories by default. Only an opted-in, accepted
+  [OSC 7577](osc7577.md) report can request a new program after a cold start.
+* `session.json` is checkpointed on startup, layout changes and orderly
+  shutdown, so a killed GUI doesn't have to run a quit hook. Tile and
+  floating leaves gain an optional `session_id`, independent of the local
+  integer `pane` used by focus and zoom. For example, an old leaf
+  `{"pane":1,"cwd":"/tmp"}` loads as a new shell and is next saved as
+  `{"pane":1,"cwd":"/tmp","session_id":"85c13123bcab42d78967704f1758c725"}`.
+  Old v1/v2 files still work; adding an ID doesn't require changing the
+  version. Older clients ignoring the field can only restore a fresh
+  shell and may overwrite the mapping: stop the daemon before downgrading.
+* Closing a non-last window now retains its layout in the optional
+  `detached_windows` array (same shape as `windows`, version 2); relaunch
+  restores open windows first, then detached ones. Closing the last window
+  still saves it as an open window. **Save Session** pins a restore point
+  for the current run; **Restore Session** uses it, or the checkpoint on
+  disk otherwise. A restore reuses matching live sessions and terminates
+  current shells excluded from the restored layout. For alternate window
+  drivers `Terminal_app.dispose_model` now **detaches** panes.
+* The child inherits the daemon's startup environment, with the requested
+  executable and launch directory supplied per create. To pick up new
+  inherited environment settings, explicitly end the daemon before your
+  next launch. Headless runs without `MLREX_HOME` or `--restore` use a
+  throwaway server, never the desktop one.
+
+### Local wire format, version 1
+
+Each frame is a big-endian u32 payload length (1…1,048,576), then an ASCII
+tag byte and its fields. `n` below is a big-endian u32, `s` is a u32 byte
+length and those bytes (binary-safe), `[s]` is a u32 count and that many
+strings. IDs are 1–64 ASCII letters, digits, `_` or `-`. Each stream must
+first send `H n(version=1)`. No application secret or handshake reply.
+
+| Request | Effect / reply |
+|---|---|
+| `C s(id) s(cwd) n(cols) n(rows) [s](argv)` | Create if missing, otherwise leave the existing session untouched. `argv[0]` is the absolute executable; a sole executable starts with login-style `argv[0]`. |
+| `A s(id)` | Subscribe this stream to one shell; `a s(id) n(cols) n(rows) n(created)` gives its current size and whether this stream just created it. `R s(id) s(bytes)` is frozen replay, followed by `O s(id) s(bytes)` for live output. `X s(id)` follows the final bytes on exit. |
+| `W s(id) s(bytes)` / `Z s(id) n(cols) n(rows)` | Write to the PTY / update its size. Use nonzero dimensions up to 65535. |
+| `F s(id)` | Append the Clear Screen VT sequence to the display stream, not the shell's input. |
+| `D s(id)` / socket EOF | Unsubscribe, without killing the shell. A reader falling more than a full ring behind live output is disconnected rather than blocking the shell. |
+| `L` / `P` | Reply `l [s](ids)` (including retained exited sessions) / `p`. |
+| `K s(id)` / `Q` | Kill and forget one shell / shut down the server and all its shells. |
+
+For example, after Hello send `C` then `A` with the same ID to attach or
+create atomically with respect to competing creates; `A` alone never
+spawns. A failed create or unknown attach yields `E s(reason)`; malformed
+frames disconnect that peer. The GUI uses one nonblocking subscription
+stream per pane for independent replay and input backpressure. The lock
+file elects a single socket owner across simultaneous auto-launches.
+Run `python3 test/test_persist.py` after `dune build` to exercise the
+native GUI, daemon, binary replay cap, and abrupt process death.
+
 ## Floating panes
 
 **⌥⌘Return** moves the focused terminal between tiles and a floating card
@@ -157,6 +252,9 @@ navigation keys do not reach the shell. Outside the bar the existing pane,
 divider, tab, selection and mouse-report routing still apply.
 
 ### Persistent session and launch behavior
+
+This section records the original layout-only version. Process lifetime,
+close, save and restore behavior are superseded by [Live session server](#live-session-server).
 
 Previously every launch started fresh. A normal launch or `--restore`
 now loads `~/.mlrex/session.json` when available; otherwise `--windows`,

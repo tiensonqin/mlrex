@@ -1,7 +1,7 @@
 (* mlrex terminal application: tabs and splits over live shells in the
    lui native backend.
 
-   Architecture: pane runtime state (terminal model, pty, process) is
+   Architecture: pane runtime state (terminal model, server subscription) is
    effectful and lives in a global registry keyed by pane id — the Elm
    model holds only pure structure (tabs, split tree, focus). The window
    driver pumps every pane once per frame via [pump_global] and forwards
@@ -13,8 +13,8 @@ open Lui_elements
 
 type pane_rt = {
   term : Mlterm.t;
-  fd : int;
-  pid : int;
+  session : Session_client.t;
+  created : bool;
   mutable alive : bool;
   mutable title : string;
   launch_cwd : string;
@@ -26,8 +26,6 @@ type pane_rt = {
   encoder : Mlterm.mouse_encoder;
   mutable wheel_remainder : float;
   mutable wheel_x_remainder : float;
-  queue : bytes Queue.t;
-  mutable sent : int;
   mutable sel : (int * int * int * int) option;  (* inclusive absolute screen rows *)
   mutable cw : int;                 (* cell metrics last sent to the terminal model *)
   mutable ch : int;
@@ -47,8 +45,7 @@ type desktop = {
   notify : string -> string -> unit;
 }
 
-(* Only reap children we started. Neither notification delivery nor a
-   closing shell may stall the event pump waiting for an OS process. *)
+(* Reap our notification helpers, never the server's shell processes. *)
 let reap_later = ref []
 let reap_children () =
   reap_later := List.filter (fun pid ->
@@ -79,8 +76,9 @@ let desktop = ref {
 let font_size_min = 8
 let font_size_max = 32
 module Files = Mlwin.Files
-let files_enabled = not (Array.mem "--headless" Sys.argv)
-  || Option.exists ((<>) "") (Sys.getenv_opt "MLREX_HOME") || Array.mem "--restore" Sys.argv
+let files_enabled = not (Array.length Sys.argv > 1 && List.mem Sys.argv.(1) ["--server";"--resume-exec"]) &&
+  (not (Array.mem "--headless" Sys.argv)
+   || Option.exists ((<>) "") (Sys.getenv_opt "MLREX_HOME") || Array.mem "--restore" Sys.argv)
 let config = if not files_enabled then [] else Files.guarded "config.json" [] (fun () ->
   match Files.read "config.json" with None -> [] | Some (Obj kv) -> kv | _ -> Files.invalid ())
 let setting k = List.assoc_opt k config
@@ -103,11 +101,9 @@ let toggle_theme () =
 let tone dark day = if !light then day else dark
 
 
-(* shell integration: write an embedded zshrc once per run; spawn_pane
-   exports MLREX_ZDOTDIR so child shells pick it up *)
+(* The server owns the lifetime of the integration directory too. *)
 let zshrc_content =
   {|# mlrex shell integration
-[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc"
 mlrex_precmd() {
   emulate -L zsh
   local LC_ALL=C dir='' byte escaped
@@ -123,34 +119,67 @@ mlrex_preexec() { printf '\e]133;C\a' }
 precmd_functions+=(mlrex_precmd)
 preexec_functions+=(mlrex_preexec)
 |}
+
+let zlogin_content =
+  {|# Run after the user's login files and first-prompt hooks, only in the
+# original shell. No reported value ever becomes shell source or tty input.
+if [[ ${MLREX_RESUME_MODE-} == (job|exec):$$ ]]; then
+  _mlrex_resume_once() {
+    emulate -L zsh
+    local mode=$MLREX_RESUME_MODE helper=$MLREX_RESUME_HELPER file=$MLREX_RESUME_FILE
+    unset MLREX_RESUME_MODE MLREX_RESUME_HELPER MLREX_RESUME_FILE
+    precmd_functions=(${precmd_functions:#_mlrex_resume_once})
+    if [[ $mode == exec:$$ ]]; then
+      exec "$helper" --resume-exec "$file"
+    else
+      command "$helper" --resume-exec "$file"
+    fi
+  }
+  precmd_functions+=(_mlrex_resume_once)
+fi
+|}
 let ensure_shell_integration () =
   let dir = Filename.temp_dir ~perms:0o700 "mlrex-zdotdir-" "" in
-  let rc = Filename.concat dir ".zshrc" in
-  Out_channel.with_open_text rc (fun oc -> output_string oc zshrc_content);
-  at_exit (fun () -> try Sys.remove rc; Unix.rmdir dir with Sys_error _ | Unix.Unix_error _ -> ());
+  let files = [".zshenv","";".zprofile","";".zshrc",zshrc_content;
+               ".zlogin",zlogin_content;".zlogout",""] in
+  List.iter (fun (file,extra) ->
+    Out_channel.with_open_text (Filename.concat dir file) (fun oc ->
+      Printf.fprintf oc {|ZDOTDIR=${MLREX_USER_ZDOTDIR:-$HOME}
+if [[ $ZDOTDIR != "$MLREX_ZDOTDIR" && -f "$ZDOTDIR/%s" ]]; then
+  source "$ZDOTDIR/%s"
+fi
+export MLREX_USER_ZDOTDIR=${ZDOTDIR:-$HOME}
+export ZDOTDIR=$MLREX_ZDOTDIR
+%s|} file file extra)) files;
+  at_exit (fun () -> try List.iter (fun (f,_) -> Sys.remove (Filename.concat dir f)) files;
+    Unix.rmdir dir with Sys_error _ | Unix.Unix_error _ -> ());
   Unix.putenv "MLREX_ZDOTDIR" dir
-let () = ensure_shell_integration ()
 
-let spawn_pane ?(font_size = font_size_default) ?(cwd="") id cols rows =
+let spawn_pane ?(font_size = font_size_default) ?(cwd="") ?session_id id cols rows =
   let shell = try Sys.getenv "SHELL" with Not_found -> "/bin/zsh" in
+  let sid = match session_id with Some s -> s | None -> Session_client.new_id () in
+  let session,cols,rows,created = Session_client.open_pane ~id:sid
+    ~cwd:(if cwd="" then Sys.getcwd () else cwd) ~cols ~rows ~shell in
   let term = Mlterm.create ~cols ~rows and encoder = Mlterm.mouse_encoder_create () in
   Option.iter (Mlterm.set_scrollback_lines term) scrollback_lines;
-  let fd, pid = Mlterm.Pty.spawn_in ~shell ~cols ~rows ~cwd in
-  let rt = { term; fd; pid; alive = true; title = ""; launch_cwd = cwd;
+  let rt = { term; session; created; alive = true; title = ""; launch_cwd = cwd;
              last_output = 0.; running = false; quiet_command = false; last_notice = neg_infinity; revision = 0;
              encoder; wheel_remainder = 0.; wheel_x_remainder = 0.;
-             queue = Queue.create (); sent = 0; sel = None; cw = 0; ch = 0; pane_font_size = font_size } in
+             sel = None; cw = 0; ch = 0; pane_font_size = font_size } in
   Hashtbl.replace registry id rt;
   rt
 
-let kill_pane id =
+let release_pane ~kill id =
   match Hashtbl.find_opt registry id with
   | None -> ()
   | Some rt ->
-    if rt.alive then reap_later := rt.pid :: !reap_later;
+    if kill then Session_client.control (Kill rt.session.id);
     rt.alive <- false;
-    (try Mlterm.Pty.close rt.fd with _ -> ());
+    Session_client.close rt.session;
     Hashtbl.remove registry id
+
+let kill_pane = release_pane ~kill:true
+let detach_pane = release_pane ~kill:false
 
 let local_cwd rt =
   let raw = Mlterm.pwd rt.term in
@@ -269,7 +298,7 @@ type action =
   | Zoom_toggle
   | Resize_divider of string             (* "left" "right" "up" "down" *)
   | Clear_screen | Toggle_theme | Find_open | Find_close | Find_step of bool | Find_query of string
-  | Save_session | Restore_session
+  | Save_session | Restore_session | Kill_server
   | Font_size of int                     (* absolute size, px *)
   | Font_size_step of int                (* relative size step, px *)
   | Focus_pane of int
@@ -353,18 +382,28 @@ let rec iter_panes f = function
   | Split (_,_,a,b) -> iter_panes f a; iter_panes f b
 
 let iter_tab f t = iter_panes f t.root; List.iter (fun p -> f p.pane) t.floating
-let dispose_model m = List.iter (iter_tab kill_pane) m.tabs
+let dispose_model m =
+  let rec release = function
+    | Empty -> () | Leaf id -> detach_pane id
+    | Split (_,a,left,right) ->
+      (* A close animation is already omitted from the saved layout. Finish
+         its explicit kill instead of leaving an unreferenced server shell. *)
+      if a.closing_pane <> 0 then kill_pane a.closing_pane;
+      release left; release right in
+  List.iter (fun t -> release t.root; List.iter (fun p -> detach_pane p.pane) t.floating) m.tabs
 
 module Session = struct
   open Files
-  type tree = Pane of int * string | Branch of bool * float * tree * tree
-  type saved_tab = { name:string; tree:tree option; panels:(floating * string) list;
+  type leaf = { saved:int; cwd:string; sid:string option }
+  type tree = Pane of leaf | Branch of bool * float * tree * tree
+  type saved_tab = { name:string; tree:tree option; panels:(floating * leaf) list;
                      focused:int; zoom:int }
   type window = { width:int; height:int; selected:int; tabs:saved_tab list }
 
   let pane_fields id =
-    let cwd = Option.fold ~none:"" ~some:local_cwd (Hashtbl.find_opt registry id) in
-    ("pane", Int id) :: (if cwd="" then [] else ["cwd", Str cwd])
+    let rt = Hashtbl.find registry id in
+    let cwd = local_cwd rt in
+    ("pane", Int id) :: ("session_id", Str rt.session.id) :: (if cwd="" then [] else ["cwd", Str cwd])
 
   let rec encode_node = function
     | Empty -> Null
@@ -385,10 +424,11 @@ module Session = struct
                      (if t.floating=[] then [] else ["floating",Arr (List.map panel t.floating)])) in
     Obj ["width",Int w; "height",Int h; "active",Int m.active; "tabs",Arr (List.map tab m.tabs)]
 
-  let save models focused = models <> [] && guarded "save session" false (fun () ->
+  let save ?(detached=[]) models focused = models <> [] && guarded "save session" false (fun () ->
     let has_floats = List.exists (fun (m:model) -> List.exists (fun t -> t.floating<>[]) m.tabs) models in
-    write "session.json" (Obj ["version", Int (if has_floats then 2 else 1); "focused_window", Int focused;
-                               "windows", Arr (List.map encode_window models)]); true)
+    write "session.json" (Obj (["version", Int (if has_floats || detached<>[] then 2 else 1);
+       "focused_window", Int focused; "windows", Arr (List.map encode_window models)] @
+       (if detached=[] then [] else ["detached_windows", Arr detached]))); true)
 
   let load () = guarded "restore session" None (fun () ->
     let obj = function Obj kv -> kv | _ -> invalid () in
@@ -396,7 +436,7 @@ module Session = struct
     let int = function Int n -> n | _ -> invalid () in
     let str = function Str s -> s | _ -> invalid () in
     let nonempty = function Arr (_::_ as a) -> a | _ -> invalid () in
-    let panes = ref 0 in
+    let panes = ref 0 and session_ids = Hashtbl.create 8 in
     let tab value =
       let seen = Hashtbl.create 4 in
       let pane t =
@@ -407,23 +447,28 @@ module Session = struct
         let cwd = match List.assoc_opt "cwd" (obj t) with
           | Some (Str p) when not (Filename.is_relative p || String.contains p '\000') -> p
           | _ -> "" in
-        id,cwd in
+        let sid = match List.assoc_opt "session_id" (obj t) with
+          | None -> None
+          | Some (Str s) when Session_wire.valid_id s && not (Hashtbl.mem session_ids s) ->
+            Hashtbl.add session_ids s (); Some s
+          | _ -> invalid () in
+        {saved=id;cwd;sid} in
       let rec tree t =
         match List.assoc_opt "pane" (obj t) with
-        | Some _ -> let id,cwd = pane t in Pane (id,cwd)
+        | Some _ -> Pane (pane t)
         | None ->
           let horiz = match str (get t "split") with "right" -> true | "down" -> false | _ -> invalid () in
           let ratio = match get t "ratio" with Int i -> float i | Num n -> n | _ -> invalid () in
           if not (Float.is_finite ratio) then invalid ();
           Branch (horiz, Float.max 0.1 (Float.min 0.9 ratio), tree (get t "first"), tree (get t "second")) in
       let panel t =
-        let pane,cwd = pane t in
+        let leaf = pane t in
         let bounded k lo hi =
           let n = int (get t k) in if n < lo || n > hi then invalid (); n in
-        {pane; x=bounded "x" (-16384) 16384; y=bounded "y" 0 16384;
+        {pane=leaf.saved; x=bounded "x" (-16384) 16384; y=bounded "y" 0 16384;
          width=bounded "width" 1 16384; height=bounded "height" 1 16384;
          layer=bounded "layer" 1 max_saved_layer;
-         minimized=(match get t "minimized" with Bool b -> b | _ -> invalid ())},cwd in
+         minimized=(match get t "minimized" with Bool b -> b | _ -> invalid ())},leaf in
       let panels = match List.assoc_opt "floating" (obj value) with
         | None -> [] | Some (Arr ps) -> List.map panel ps | _ -> invalid () in
       let tree = match get value "tree" with
@@ -437,7 +482,10 @@ module Session = struct
        selected=max 0 (min (List.length tabs - 1) (int (get v "active")))} in
     Option.map (fun root ->
       (match get root "version" with Int (1 | 2) -> () | _ -> invalid ());
-      let ws = nonempty (get root "windows") in if List.length ws > 8 then invalid ();
+      let ws = nonempty (get root "windows") in
+      let ws = match List.assoc_opt "detached_windows" (obj root) with
+        | None -> ws | Some (Arr rest) -> ws @ rest | _ -> invalid () in
+      if List.length ws > 8 then invalid ();
       let focus = match List.assoc_opt "focused_window" (obj root) with
         | Some (Int n) when n >= 0 && n < List.length ws -> n | _ -> 0 in
       focus,List.map window ws) (read "session.json"))
@@ -448,18 +496,19 @@ module Session = struct
     let created = ref [] in
     let tab t =
       let ids = Hashtbl.create 4 in
-      let spawn saved cwd =
+      let spawn leaf =
         let id = fresh_id () in
-        ignore (spawn_pane ~cwd id 80 24); created := id :: !created;
-        Hashtbl.add ids saved id; id in
+        let rt = spawn_pane ~cwd:leaf.cwd ?session_id:leaf.sid id 80 24 in
+        created := (id,rt.created) :: !created;
+        Hashtbl.add ids leaf.saved id; id in
       let rec make = function
-        | Pane (saved,cwd) -> Leaf (spawn saved cwd)
+        | Pane leaf -> Leaf (spawn leaf)
         | Branch (h,r,a,b) ->
           let a = make a in
           Split (h,{cur=r; target=r; vel=0.; closing_pane=0; px_extent=0},a,make b) in
       let root = Option.fold ~none:Empty ~some:make t.tree in
       let zoomed_pane = Option.value ~default:0 (Hashtbl.find_opt ids t.zoom) in
-      let floating = List.map (fun (p,cwd) -> {p with pane=spawn p.pane cwd}) t.panels in
+      let floating = List.map (fun (p,leaf) -> {p with pane=spawn leaf}) t.panels in
       let tab = {root; floating; landing=None; focus=0; zoomed_pane; tab_id=fresh_id ();
                  title="shell"; custom_title=t.name; activity=false} in
       let focus = match Hashtbl.find_opt ids t.focused with
@@ -468,8 +517,8 @@ module Session = struct
       {tab with focus} in
     try Some (focus, List.map (fun w -> let m = model_of_tabs (List.map tab w.tabs) w.selected in
       m.dimensions := w.width,w.height; m) ws)
-    with (Failure _ | Unix.Unix_error _) as e ->
-      List.iter kill_pane !created;
+    with (Failure _ | Unix.Unix_error _ | End_of_file | Session_wire.Invalid) as e ->
+      List.iter (fun (id,kill) -> release_pane ~kill id) !created;
       Printf.eprintf "mlrex: cannot start restored shells: %s\n%!" (Printexc.to_string e); None
 end
 
@@ -564,19 +613,8 @@ let remove_last_utf8 s =
   let rec start i = if i > 0 && Char.code s.[i] land 0xc0 = 0x80 then start (i-1) else i in
   String.sub s 0 (start (String.length s - 1))
 
-let rec drain_input rt =
-  match Queue.peek_opt rt.queue with
-  | None -> ()
-  | Some bytes ->
-    rt.sent <- rt.sent + Mlterm.Pty.write_from rt.fd bytes rt.sent;
-    if rt.sent = Bytes.length bytes then begin
-      ignore (Queue.take rt.queue);
-      rt.sent <- 0;
-      drain_input rt
-    end
-
 let send_bytes rt bytes =
-  if rt.alive then begin Queue.add bytes rt.queue; drain_input rt end
+  if rt.alive then Session_client.write rt.session bytes
 
 let sel_active_pane = ref (-1)
 let sel_anchor = ref (0, 0)
@@ -668,10 +706,12 @@ let commands : cmd list = [
   { cmd_name = "Toggle Light/Dark Theme"; cmd_hint = ""; cmd_tag = "theme" };
   { cmd_name = "Save Session"; cmd_hint = "all windows"; cmd_tag = "save" };
   { cmd_name = "Restore Session"; cmd_hint = "replace all windows"; cmd_tag = "restore" };
+  { cmd_name = "Kill Session Server"; cmd_hint = "terminate all shells"; cmd_tag = "killserver" };
 ]
 
 let cmd_action = function
   | "save" -> Save_session | "restore" -> Restore_session
+  | "killserver" -> Kill_server
   | "theme" -> Toggle_theme
   | "newtab" -> New_tab
   | "closetab" -> Close_tab
@@ -824,11 +864,8 @@ let set_font_size size m =
 let clear_focused_screen m =
   match active_pane_rt m with
   | Some rt when rt.alive ->
-    (* Feed the erase sequence to the terminal model itself.  This is a
-       local clear, not shell input: sending it to the pty would depend on
-       the foreground program echoing it back. *)
-    Mlterm.write rt.term (Bytes.of_string "\x1b[2J\x1b[3J\x1b[H");
-    rt.revision <- rt.revision + 1;
+    (* Include the visual reset in the replay stream, never in shell input. *)
+    Session_client.push rt.session (Clear rt.session.id);
     Mlterm.scroll_bottom rt.term;
     rt.sel <- None;
     { m with version = m.version + 1 }
@@ -853,6 +890,7 @@ let divider_path target node =
    preferring the boundary on that side and falling back to the inward
    boundary at the edge.  Only the spring target changes; [cur] keeps
    interpolating in the frame pump, matching pointer drags after release. *)
+let layout_dirty = ref false
 let resize_focused_divider dir m =
   let t = active_tab m in
   match divider_path t.focus t.root with
@@ -882,6 +920,7 @@ let resize_focused_divider dir m =
        if target = s.step_anim.target then m
        else begin
          s.step_anim.target <- target;
+         layout_dirty := true;
          { m with version = m.version + 1 }
        end)
 
@@ -904,6 +943,7 @@ let rec update_inner model action =
   | Restore_pane id -> set_minimized model ~all:false ~id false
   | Restore_all -> set_minimized model ~all:true ~id:0 false
   | Save_session | Restore_session -> Queue.add action session_requests; model
+  | Kill_server -> Session_client.control Shutdown; model
   | Context menu -> { model with menu; version = model.version + 1 }
   | Choose action ->
     let m = { model with menu = None; version = model.version + 1 } in
@@ -1191,6 +1231,7 @@ let rec update_inner model action =
       | Split (_, anim, a, b) -> anim.target <- 0.5; anim.closing_pane <- 0; reset a; reset b
     in
     reset (active_tab model).root;
+    layout_dirty := true;
     { model with version = model.version + 1 }
   | Zoom_toggle -> toggle_zoom model
   | Resize_divider dir -> resize_focused_divider dir model
@@ -1387,7 +1428,7 @@ let sync_sizes () =
         rt.cw <- cell_w_px;
         rt.ch <- cell_h_px;
         if want_cols <> cols || want_rows <> rows then
-          Mlterm.Pty.resize rt.fd ~cols:want_cols ~rows:want_rows
+          Session_client.resize rt.session ~cols:want_cols ~rows:want_rows
       end
     | _ -> ()) pane_rects
 
@@ -1496,6 +1537,7 @@ let on_output ~now ~background rt tab =
 
 let pump_global ?frame_dt ~now ~models ~focused () =
   reap_children ();
+  Session_client.reap ();
   let slowmo = match Sys.getenv_opt "MLREX_SLOWMO" with
     | Some v -> (try Float.of_string v with _ -> 1.0)
     | None -> 1.0 in
@@ -1511,19 +1553,16 @@ let pump_global ?frame_dt ~now ~models ~focused () =
   let pump m current ti tb id =
     let rt = Hashtbl.find registry id in
     if rt.alive then begin
-      drain_input rt;
-      let data = Mlterm.Pty.read rt.fd 65536 in
-      if String.length data > 0 then begin
-        Mlterm.write rt.term (Bytes.of_string data);
+      Session_client.poll rt.session (fun ~replay data ->
+        Mlterm.write rt.term (Bytes.unsafe_of_string data);
         rt.revision <- rt.revision + 1;
         rt.title <- Mlterm.title rt.term;
         total := !total + String.length data;
         (* activity flag: output in a pane of an unfocused tab *)
-        if ti <> m.active then tb.activity <- true;
-        on_output ~now ~background:(not current || ti <> m.active || tb.focus <> id) rt tb
-      end else if Mlterm.Pty.child_status rt.pid <> 0 then begin
+        if not replay && ti <> m.active then tb.activity <- true;
+        on_output ~now ~background:(not replay && (not current || ti <> m.active || tb.focus <> id)) rt tb);
+      if rt.session.closed then begin
         rt.alive <- false;
-        Queue.clear rt.queue;
         incr total
       end
     end in
@@ -2001,7 +2040,7 @@ let win_mouse_down x y ~clicks ~button ~mods =
   | _ -> (match divider_at x y with
     | Some d when button = 1 && d.div_anim.closing_pane = 0 ->
       if clicks = 2 then begin
-        d.div_anim.target <- 0.5; d.div_anim.vel <- 0.; [Pumped 1]
+        d.div_anim.target <- 0.5; d.div_anim.vel <- 0.; layout_dirty := true; [Pumped 1]
       end else begin
         let pos = if d.div_horiz then x else y in
         let extent = max 1 (d.div_extent - divider_width) in
@@ -2078,6 +2117,7 @@ let win_mouse_move x y ~mods =
      let ratio = Float.min 0.9 (Float.max 0.1 ((pos -. float d.div_origin +. grab_offset) /. float ext)) in
      d.div_anim.cur <- ratio;
      d.div_anim.target <- ratio;
+     layout_dirty := true;
      d.div_anim.vel <- 0.0;
      acts := [ Pumped 1 ]
    | Wd_tab (i, offset) ->
@@ -2364,6 +2404,7 @@ let view _ctx model_s send : t =
 let update model action =
   activate model;
   let m = update_inner model action in
+  if m.tabs != model.tabs || m.active <> model.active then layout_dirty := true;
   activate m;
   let t = active_tab m in
   sync_sizes ();

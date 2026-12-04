@@ -19,6 +19,7 @@ file. All keys are optional; without a file, mlrex uses the defaults below.
 | `font_size` | `13` | Integer terminal font size in logical pixels, clamped to 8–32. The window's font-size shortcuts still work; they do not rewrite this setting. |
 | `scrollback_lines` | Unset (Ghostty's native budget) | Nonnegative integer target for **physical rows per pane**, including wrapped rows. Ghostty prunes complete pages, not individual rows: more history than the target, even at zero, can remain. Ghostty's byte budget also applies. |
 | `theme` | `"dark"` | `"light"` or `"dark"` for window chrome and default terminal foreground/background. Explicit terminal palette/RGB colors are not inverted. |
+| `resume_policy` | `"off"` | `"verify-mac-only"` opts in to executing [authenticated OSC 7577 program reports](osc7577.md) without confirmation on **cold** pane restoration. Unrecognized values disable it. Read at **session server startup**, not on GUI reattachment. |
 
 **Toggle Light/Dark Theme** in the command palette changes the running theme
 and saves just `theme`, preserving the other JSON fields. Unknown settings
@@ -27,16 +28,31 @@ continues with defaults.
 
 ## Session and file locations
 
-Normal launches restore `~/.mlrex/session.json` if it exists. **Save Session**
-takes a snapshot of all windows. **Restore Session** replaces the current
-windows and their shells with the saved layout and fresh shells. Save any
-work in running programs before restoring. On quit, mlrex saves the current
-layout automatically. The file includes tab titles, geometry and available
-local directories, **not terminal output or running jobs**. To start without
-a saved layout, quit mlrex, then move `session.json` aside.
+Normal launches restore `~/.mlrex/session.json` if it exists. Shells live
+in a separate, automatically started session server, not in the window.
+Quitting, closing a window, or losing the GUI process leaves its jobs
+running. Relaunch reattaches and replays up to 10 MiB of terminal output
+per pane. Closing a **pane or tab** still terminates its shells.
 
-Set `MLREX_HOME` to a directory to read and write both JSON files somewhere
-else (it is the directory itself, not a parent of `.mlrex`). For example:
+Layout changes are checkpointed automatically. **Save Session** also marks
+a layout to return to with **Restore Session** during this run. Restore
+reattaches matching shells; it terminates panes discarded by that explicit
+restore. The JSON contains geometry, session IDs, tab titles and available
+local directories, **not terminal output**. Use **Kill Session Server** to
+end all shells and discard all replay history. To start from scratch, do
+that, quit, then move `session.json` aside. With program resume enabled,
+also remove the private `resume/` directory to discard recorded commands.
+
+To enable program resume, add `"resume_policy": "verify-mac-only"` to
+your own non-group/world-writable `config.json`. Plan a server restart
+when you can end the current jobs: quitting just the GUI does not apply
+this setting. To disable it, set `"resume_policy": "off"` and restart the
+server. Disabled startup discards old records in its private `resume/`.
+Live-shell reattachment and layout persistence do not require program resume.
+
+Set `MLREX_HOME` to isolate the JSON files **and** server socket. Use a
+directory you own that is not writable by others (it is the directory
+itself, not a parent of `.mlrex`). For example:
 
 ```sh
 MLREX_HOME="$(mktemp -d)" _build/default/src/main.exe --headless 120

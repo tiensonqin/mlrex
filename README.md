@@ -5,6 +5,10 @@ self-drawn native backend — tabs, split panes, and draggable floating terminal
 Press ⌥⌘Return to float or dock a pane, and ⌥⌘M to minimize a floating pane.
 Click its capsule to restore it. See [Floating panes](docs/api-migrations.md#floating-panes).
 
+Quit or close a window without stopping its shells. On relaunch, mlrex
+reattaches to the same processes and replays their terminal output. Use
+**Kill Session Server** in the command palette to end all sessions.
+
 Design targets and the interaction research behind them: [docs/ux-comparison.md](docs/ux-comparison.md).
 
 For fonts, scrollback, appearance and session restore, see
