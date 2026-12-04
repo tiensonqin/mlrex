@@ -1,10 +1,10 @@
-(* Local protocol v1. No Marshal, text encoding, or assumptions about Unix
+(* Local protocol. No Marshal, text encoding, or assumptions about Unix
    stream packet boundaries. Strings (including terminal I/O) are byte strings. *)
 type msg =
-  | Hello | Create of string * string * int * int * string list
+  | Hello | Hello_reports | Create of string * string * int * int * string list
   | Attach of string | Attached of string * int * int * bool
   | Write of string * string | Resize of string * int * int
-  | Replay of string * string | Output of string * string
+  | Replay of string * string | Output of string * string | Report_output of string * string
   | Detach of string | List_sessions | Sessions of string list
   | Kill of string | Exited of string | Ping | Pong | Shutdown
   | Error of string | Clear of string
@@ -28,7 +28,7 @@ let encode msg =
   let strs xs = int (List.length xs); List.iter str xs in
   let size c r = int c; int r in
   (match msg with
-   | Hello -> tag 'H'; int 1
+   | Hello -> tag 'H'; int 1 | Hello_reports -> tag 'H'; int 2
    | Create (id,cwd,c,r,argv) -> tag 'C'; str id; str cwd; size c r; strs argv
    | Attach id -> tag 'A'; str id
    | Attached (id,c,r,created) -> tag 'a'; str id; size c r; int (Bool.to_int created)
@@ -36,6 +36,7 @@ let encode msg =
    | Resize (id,c,r) -> tag 'Z'; str id; size c r
    | Replay (id,s) -> tag 'R'; str id; str s
    | Output (id,s) -> tag 'O'; str id; str s
+   | Report_output (id,s) -> tag 'o'; str id; str s
    | Detach id -> tag 'D'; str id | Clear id -> tag 'F'; str id
    | List_sessions -> tag 'L' | Sessions ids -> tag 'l'; strs ids
    | Kill id -> tag 'K'; str id | Exited id -> tag 'X'; str id
@@ -60,7 +61,7 @@ let decode b =
   let size () = let c = dim () in let r = dim () in c,r in
   let data f = let k = id () in f k (str ()) in
   let v = match Bytes.get b 0 with
-    | 'H' when int () = 1 -> Hello
+    | 'H' -> (match int () with 1 -> Hello | 2 -> Hello_reports | _ -> raise Invalid)
     | 'C' -> let k = id () in let cwd = str () in let c,r = size () in
       Create (k,cwd,c,r,strs 129)
     | 'A' -> Attach (id ())
@@ -68,6 +69,7 @@ let decode b =
     | 'W' -> data (fun k s -> Write (k,s)) | 'Z' -> let k = id () in
       let c,r = size () in Resize (k,c,r)
     | 'R' -> data (fun k s -> Replay (k,s)) | 'O' -> data (fun k s -> Output (k,s))
+    | 'o' -> data (fun k s -> Report_output (k,s))
     | 'D' -> Detach (id ()) | 'F' -> Clear (id ()) | 'L' -> List_sessions | 'l' -> Sessions (strs 65536)
     | 'K' -> Kill (id ()) | 'X' -> Exited (id ())
     | 'P' -> Ping | 'p' -> Pong | 'Q' -> Shutdown | 'E' -> Error (str ())

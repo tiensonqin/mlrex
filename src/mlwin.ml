@@ -5,6 +5,28 @@ external mouse_screen : unit -> float * float = "mlwin_mouse_screen"
 external set_cursor : string -> unit = "mlwin_set_cursor"
 external confirm_open_uri : string -> bool = "mlwin_confirm_open_uri"
 
+module Socket_wake = struct
+  external create : unit -> Unix.file_descr = "mlwin_wake_queue"
+  external arm : Unix.file_descr -> Unix.file_descr -> bool -> unit = "mlwin_wake_arm"
+  external wait : Unix.file_descr -> Unix.file_descr -> bool = "mlwin_wake_wait"
+
+  let with_monitor ~notify run =
+    let q = create () in
+    Fun.protect ~finally:(fun () -> Unix.close q) @@ fun () ->
+    Unix.set_close_on_exec q;
+    let r,w = Unix.pipe ~cloexec:true () in
+    Fun.protect ~finally:(fun () -> Unix.close r) @@ fun () ->
+    let worker =
+      try
+        arm q r false;
+        Domain.spawn (fun () -> while wait q r do notify () done)
+      with exn -> Unix.close w; raise exn in
+    (* EOF on the private pipe wakes kevent, even with no panes left. Join
+       before releasing the queue or tearing down the SDL event subsystem. *)
+    Fun.protect ~finally:(fun () -> Unix.close w; Domain.join worker)
+      (fun () -> run (arm q))
+end
+
 (* Small local files; use the bridge's string/number codec so paths, unicode
    and escaped titles have the same representation as the rest of the UI. *)
 module Files = struct

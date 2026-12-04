@@ -501,7 +501,7 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
      end;
      Ui.frame_done s.ui;
      d.frame <- d.frame + 1;
-     Checksum.add_scene d.checksum (Lui_host.scene s.host);
+     if !headless then Checksum.add_scene d.checksum (Lui_host.scene s.host);
      if !headless && not !(d.gl_live_cell) then
        log "win=%d frame=%d ops=%d" d.idx d.frame
          (List.length (Lui_host.scene s.host).Lui_scene.ops);
@@ -1165,6 +1165,18 @@ let setup_shell () =
 
 (* ---------- main ---------- *)
 
+(* SDL waits for its event queue, not for Unix fds. Use a private event
+   (not Exposed, which forces a redundant paint) solely to end that wait. *)
+let with_session_wakes loop =
+  if !headless then loop ignore else
+  let module Raw = Sdl3.Sdl in
+  let typ = Raw.Event.registers 1 in
+  if typ < Raw.event_user || typ >= Raw.event_last then
+    failwith "could not register session wake event";
+  let event = Raw.Event.create ~typ () in
+  Mlwin.Socket_wake.with_monitor ~notify:(fun () -> ignore (Raw.Event.push event))
+    (fun arm -> loop (fun () -> Terminal_app.arm_session_wakes arm))
+
 let () =
   let args = List.tl (Array.to_list Sys.argv) in
   (match args with ["--resume-exec";file] ->
@@ -1248,6 +1260,7 @@ let () =
           !m < n
         | None -> Multi.count windows > 0)
   in
+  with_session_wakes (fun arm_wakes ->
   while continue () do
     let t0 = perf_s () in
     drain_events e;
@@ -1260,6 +1273,8 @@ let () =
     let now = if !headless then !headless_elapsed +. float !iter_no /. 60. else t0 in
     let pumped = Terminal_app.pump_global ~now ~models:ms ~focused
       ?frame_dt:(if !headless then Some (1. /. 60.) else None) () in
+    if frame_stats && pumped > 0 then
+      log "pump_stats: time_s=%.6f activity=%d" (perf_s ()) pumped;
     let pumped =
       let now = if !headless then float !iter_no /. 60. else t0 in
       if now -. !last_drag_tick < 0.25 then pumped else begin
@@ -1351,15 +1366,18 @@ let () =
        Multi.iter windows (fun s ->
          ignore (Lui_app.send s.driver.app Terminal_app.Tick))
      end);
-    (* heartbeat: the terminal always ticks — cursor blink, shell output
-       in unfocused tabs, and test injection all need a bounded wait *)
+    (* Blink, drag and debug injection have a bounded idle interval. Pane
+       traffic wakes the SDL wait independently of this heartbeat. *)
     wait_ms := Float.min !wait_ms 250.;
-    if pumped > 0 then wait_ms := Float.min !wait_ms 16.;
     (* keep the loop turning while scripted test actions remain *)
     if Array.length script > 0 && (!iter_no - 10) / script_step < Array.length script
     then wait_ms := Float.min !wait_ms 100.;
     if Terminal_app.any_animating ms then wait_ms := Float.min !wait_ms 16.;
     if not !headless && continue () then begin
+      (* Arm *after* the pump and input dispatch. If there are bytes left
+         after a fairness budget, or bytes arrived in between, registration
+         fires immediately. Never subscribe to an idle writable socket. *)
+      if !wait_ms > 0. then arm_wakes ();
       Lui_metal.set_sdl_waiting true;
       let received =
         Fun.protect ~finally:(fun () -> Lui_metal.set_sdl_waiting false) (fun () ->
@@ -1373,7 +1391,7 @@ let () =
         drain_events e
       end
     end
-  done;
+  done);
   Multi.iter windows (fun s ->
       stats_report s.driver.stats
         (!(s.driver.renderer_cell)).Lui_host.name;

@@ -623,10 +623,15 @@ let write_to_focused m bytes =
   match active_pane_rt m with
   | Some rt when rt.alive && Bytes.length bytes > 0 ->
     sel_active_pane := -1;
+    let total,top,rows = Mlterm.scrollbar rt.term in
+    let scrolled = top < total - rows in
+    let redraw = scrolled || rt.sel <> None in
     rt.sel <- None;
     Mlterm.scroll_bottom rt.term;
     send_bytes rt bytes;
-    { m with version = m.version + 1 }
+    (* Echo belongs to the program; don't rebuild the old screen before
+       its reply. Clearing a selection or leaving scrollback is immediate. *)
+    if redraw then { m with version = m.version + 1 } else m
   | _ -> m
 
 (* Insert a split at the focused leaf: the leaf becomes a split of the
@@ -1553,8 +1558,12 @@ let pump_global ?frame_dt ~now ~models ~focused () =
   let pump m current ti tb id =
     let rt = Hashtbl.find registry id in
     if rt.alive then begin
-      Session_client.poll rt.session (fun ~replay data ->
-        Mlterm.write rt.term (Bytes.unsafe_of_string data);
+      Session_client.poll rt.session (fun ~replay ~reports data ->
+        let bytes = Bytes.unsafe_of_string data in
+        if reports then begin
+          if Mlterm.write_reports rt.term bytes then
+            Session_client.write rt.session (Bytes.unsafe_of_string (Mlterm.take_pty_out rt.term))
+        end else Mlterm.write rt.term bytes;
         rt.revision <- rt.revision + 1;
         rt.title <- Mlterm.title rt.term;
         total := !total + String.length data;
@@ -1570,6 +1579,11 @@ let pump_global ?frame_dt ~now ~models ~focused () =
     let current = Option.exists (fun fm -> fm.dimensions == m.dimensions) focused in
     List.iteri (fun i tb -> iter_tab (pump m current i tb) tb) m.tabs) models;
   if animating && !total = 0 then 1 else !total
+
+let arm_session_wakes arm =
+  Hashtbl.iter (fun _ rt ->
+    let s = rt.session in
+    if not s.closed then arm s.fd (s.tx.pending > 0)) registry
 
 
 (* ---------- rendering ---------- *)

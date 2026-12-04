@@ -54,19 +54,27 @@ let drain fd tx until =
   done
 
 let open_pane ~id ~cwd ~cols ~rows ~shell =
-  let fd = ensure () in
-  let t = {id;fd;rx=reader ();tx=writer ();closed=false} in
+  let open_stream fd = {id;fd;rx=reader ();tx=writer ();closed=false} in
+  let probe = open_stream (ensure ()) in
+  let until = Unix.gettimeofday () +. 4. in
+  let rec recv t = try receive t.fd t.rx with
+    | Unix.Unix_error (e,_,_) when would_block e -> wait t.fd ~write:false until; recv t in
+  (* An existing v1 daemon closes an unknown hello. Negotiate before Create,
+     so falling back cannot start or detach a second child. *)
+  let t = try
+    send probe Hello_reports; drain probe.fd probe.tx until;
+    if recv probe <> Pong then raise Invalid; probe
+  with
+  | End_of_file | Unix.Unix_error ((EPIPE | ECONNRESET),_,_) ->
+    close probe;
+    let legacy = open_stream (connect ()) in send legacy Hello; legacy
+  | exn -> close probe; raise exn in
   try
-    let until = Unix.gettimeofday () +. 4. in
-    send t Hello; send t (Create (id,cwd,cols,rows,[shell])); send t (Attach id);
-    drain fd t.tx until;
-    let rec attached () =
-      try match receive fd t.rx with
-        | Attached (k,c,r,created) when k=id -> t,c,r,created
-        | Error why -> failwith why | _ -> raise Invalid
-      with Unix.Unix_error (e,_,_) when would_block e ->
-        wait fd ~write:false until; attached () in
-    attached ()
+    send t (Create (id,cwd,cols,rows,[shell])); send t (Attach id);
+    drain t.fd t.tx until;
+    match recv t with
+    | Attached (k,c,r,created) when k=id -> t,c,r,created
+    | Error why -> failwith why | _ -> raise Invalid
   with exn -> close t; raise exn
 
 let write t bytes = with_io t (fun () ->
@@ -80,8 +88,12 @@ let poll t output = with_io t (fun () ->
   flush t.fd t.tx;
   for _ = 1 to 16 do
     match receive t.fd t.rx with
-    | Output (id,s) when id=t.id -> output ~replay:false s
-    | Replay (id,s) when id=t.id -> output ~replay:true s
+    | Output (id,s) when id=t.id -> output ~replay:false ~reports:false s
+    | Report_output (id,s) when id=t.id ->
+      (* A query flood must not accumulate unbounded generated input behind a
+         stopped PTY. Never shed keyboard/paste bytes already queued. *)
+      output ~replay:false ~reports:(t.tx.pending < max_frame) s
+    | Replay (id,s) when id=t.id -> output ~replay:true ~reports:false s
     | Exited id when id=t.id -> raise End_of_file
     | _ -> raise Invalid
   done)

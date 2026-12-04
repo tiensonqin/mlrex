@@ -8,6 +8,43 @@
 #include <caml/alloc.h>
 #include <caml/memory.h>
 #include <string.h>
+#include <sys/event.h>
+#include <errno.h>
+#include <caml/threads.h>
+#include <caml/unixsupport.h>
+
+/* One kqueue covers all pane subscriptions, including background tabs.
+   Filters are tied to the open descriptor (close removes them); the worker
+   never dereferences a pane or does I/O on a potentially recycled fd. */
+CAMLprim value mlwin_wake_queue(value unit) {
+  int fd = kqueue();
+  if (fd == -1) caml_uerror("kqueue", Nothing);
+  return Val_int(fd);
+}
+
+CAMLprim value mlwin_wake_arm(value queue, value socket, value write_pending) {
+  struct kevent changes[2];
+  EV_SET(&changes[0], Int_val(socket), EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+  EV_SET(&changes[1], Int_val(socket), EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+  int rc;
+  do rc = kevent(Int_val(queue), changes, Bool_val(write_pending) ? 2 : 1, NULL, 0, NULL);
+  while (rc == -1 && errno == EINTR);
+  if (rc == -1) caml_uerror("kevent arm", Nothing);
+  return Val_unit;
+}
+
+CAMLprim value mlwin_wake_wait(value queue, value stop) {
+  int q = Int_val(queue), stop_fd = Int_val(stop), n;
+  struct kevent ready[32];
+  caml_enter_blocking_section();
+  do n = kevent(q, NULL, 0, ready, 32, NULL); while (n == -1 && errno == EINTR);
+  int err = errno;
+  caml_leave_blocking_section();
+  if (n == -1) caml_unix_error(err, "kevent wait", Nothing);
+  for (int i = 0; i < n; ++i)
+    if (ready[i].ident == (uintptr_t)stop_fd) return Val_false;
+  return Val_true;
+}
 
 #define NSWindowStyleMaskFullSizeContentView (1UL << 15)
 

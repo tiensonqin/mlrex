@@ -2,11 +2,8 @@
    pane. One [t] is one terminal — feed it program output with [write],
    read the viewport with [row], and mirror its size with [resize].
 
-   v0 note: write-pty responses (cursor position reports and other
-   queries programs make) are not yet delivered back — the writePTY
-   callback of the C API is not registered. Shells and full-screen
-   programs that query capabilities still render; cooked-mode query
-   answers land in a later revision. *)
+   Use [write_reports] only on a server-designated live output range. If
+   true, drain [take_pty_out]. [write] never generates input during replay. *)
 
 type t
 
@@ -23,6 +20,7 @@ type cell = {
 external create : cols:int -> rows:int -> t = "mlterm_create"
 external set_scrollback_lines : t -> int -> unit = "mlterm_set_scrollback_lines"
 external write : t -> bytes -> unit = "mlterm_write"
+external write_reports : t -> bytes -> bool = "mlterm_write_reports"
 external resize : t -> cols:int -> rows:int -> cw:int -> ch:int -> unit = "mlterm_resize"
 external size : t -> int * int = "mlterm_size"
 external cursor : t -> int * int = "mlterm_cursor"
@@ -39,11 +37,8 @@ external take_effects : t -> string * string * string = "mlterm_take_effects"
 
 external row_raw : t -> int -> (string * int * int * int * int * int * int) array = "mlterm_row"
 
-let row t y =
-  Array.map
-    (fun (text, wide, fg_tag, fg, bg_tag, bg, attrs) ->
-      { text; wide; fg_tag; fg; bg_tag; bg; attrs })
-    (row_raw t y)
+(* The stub already allocates the seven fields in [cell] declaration order. *)
+external row : t -> int -> cell array = "mlterm_row"
 
 (* ---- mouse reporting, bracketed paste, hyperlinks ---- *)
 

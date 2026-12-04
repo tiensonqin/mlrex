@@ -323,12 +323,12 @@ end
 type shell = {
   id : string; cwd : string; created : float; history : Ring.t;
   mutable cols : int; mutable rows : int; mutable master : Unix.file_descr option;
-  mutable child : int option; input : writer;
+  mutable child : int option; input : writer; mutable report_pos : int;
   resume : Resume.pane; once : string;
 }
 type subscription = { shell : shell; mutable pos : int; replay_end : int;
                       mutable snapshot : bytes option }
-type peer = { fd : Unix.file_descr; rx : reader; tx : writer; mutable hello : bool;
+type peer = { fd : Unix.file_descr; rx : reader; tx : writer; mutable hello : bool; mutable reports : bool;
               mutable created : string option; mutable sub : subscription option }
 
 let serve listener ~still_bound =
@@ -366,6 +366,7 @@ let serve listener ~still_bound =
     enqueue p.tx (encode msg) in
   let command p = function
     | Hello when not p.hello -> p.hello <- true
+    | Hello_reports when not p.hello -> p.hello <- true; p.reports <- true; reply p Pong
     | _ when not p.hello -> raise Invalid
     | Create (id,cwd,cols,rows,argv) ->
       if not (Hashtbl.mem shells id) then begin
@@ -387,7 +388,7 @@ let serve listener ~still_bound =
              let resume = Resume.{token;times=Hashtbl.create 4;held=None;
                                   scanner=Osc7577.scanner ();root=pid;id} in
              let s = {id;cwd;cols;rows;created=Unix.gettimeofday ();history=Ring.make ();
-                      master=Some fd;child=Some pid;input=writer ();resume;once} in
+                     master=Some fd;child=Some pid;input=writer ();report_pos=0;resume;once} in
              Hashtbl.add shells id s; Hashtbl.add masters fd s; Hashtbl.add children pid s;
              p.created <- Some id
            with Failure msg -> reply p (Error msg))
@@ -435,12 +436,19 @@ let serve listener ~still_bound =
       if a.snapshot = None && a.pos < Ring.first s.history then raise End_of_file;
       if a.pos < s.history.stop then begin
         let replay = a.pos < a.replay_end in
-        let stop = if replay then a.replay_end else s.history.stop in
+        (* Delegate each live byte to at most one report-capable view. A
+           lagging view crossing the watermark first parses its silent prefix.
+           Reports are generated on the byte that *completes* a VT query. *)
+        let reports = not replay && p.reports && a.pos >= s.report_pos in
+        let stop = if replay then a.replay_end else if p.reports && not reports then
+          s.report_pos else s.history.stop in
         let n = min chunk (stop - a.pos) in
         let data = match a.snapshot with
           | None -> Ring.slice s.history a.pos n
           | Some b -> Bytes.sub_string b (a.pos - (a.replay_end - Bytes.length b)) n in
-        reply p (if replay then Replay (s.id,data) else Output (s.id,data));
+        reply p (if replay then Replay (s.id,data) else if reports then Report_output (s.id,data)
+                 else Output (s.id,data));
+        if reports then s.report_pos <- a.pos + n;
         a.pos <- a.pos + n; if a.pos = a.replay_end then a.snapshot <- None
       end else if s.master = None then (reply p (Exited s.id); p.sub <- None)
     | _ -> () in
@@ -455,7 +463,7 @@ let serve listener ~still_bound =
       let fd,_ = Unix.accept ~cloexec:true listener in
       if not (same_user fd) then Unix.close fd else begin
         Unix.set_nonblock fd;
-        Hashtbl.add peers fd {fd;rx=reader ();tx=writer ();hello=false;created=None;sub=None}
+        Hashtbl.add peers fd {fd;rx=reader ();tx=writer ();hello=false;reports=false;created=None;sub=None}
       end
     with Unix.Unix_error (e,_,_) when would_block e || e=ECONNABORTED || e=ECONNRESET
                                       || e=EMFILE || e=ENFILE -> () in

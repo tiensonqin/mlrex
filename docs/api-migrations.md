@@ -1,5 +1,46 @@
 # Terminal and pane input changes
 
+## Native session output wakes the window loop
+
+No configuration, daemon restart or session migration is required for the
+readiness fix. A new GUI attached to an existing v1 daemon wakes on readable
+pane sockets (and on writable sockets with pending input), including
+background tabs. For example, a prompt printed after `sleep 1` no longer
+needs a keypress or heartbeat to appear. Key input still goes to the PTY;
+there is no local echo. The wake mechanism does not change cursor blink,
+reattach or replay and does not run in headless drivers.
+
+For measurements on a logged-in Mac, run `python3 test/bench_input_latency.py`
+with permission to post key events. It uses a temporary `MLREX_HOME`, a
+private PTY and a real Metal window. `LUI_FRAME_STATS=1` additionally logs
+`pump_stats: time_s=… activity=…` after a non-idle terminal pump, on the
+same monotonic clock as `frame_stats`. Activity counts output bytes in the
+benchmark, but also counts pane exits and flags animation in the general
+case. Neither record contains terminal content. See the
+[before/after timings and endpoint](input-latency.md).
+
+### Cursor and device queries during interactive programs
+
+With both a new GUI and daemon, Vim's `CSI 6 n` (cursor position),
+`CSI > c` (secondary device attributes) and `CSI ? 12 $ p` (cursor blink
+mode) receive numeric replies instead of timing out on a quick exit.
+Frozen replay and non-designated live ranges
+are display-only. Two views of the same PTY therefore do not answer a query
+twice. Queries emitted while detached are not answered on reattach. As
+with a closing terminal, losing the designated view before delivery can
+lose its reply. If generated input backs up by 1 MiB, a view suppresses
+new reports until its queue drains; typed and pasted input are not shed.
+
+Old v1 peers continue unchanged. A reporting client sends `H n(2)` and
+waits for `p` **before** creating or attaching a shell. An older daemon
+closes that probe; reconnect with `H n(1)` and leave report handling off.
+On v2 only, `o s(id) s(bytes)` means parse live output and return numeric
+CPR/DA2/DECRPM reports through ordinary `W`; `O` and `R` must never generate
+input. For example, a display-only external client can keep sending
+`H n(1)`; it need not implement terminal responses. No saved-session
+conversion is needed. Let an active v1 daemon finish normally rather
+than restarting it and interrupting running PTYs just to enable replies.
+
 ## macOS menu shortcuts and command palette
 
 **⌥⌘M** now reaches the focused floating pane without minimizing the app's
