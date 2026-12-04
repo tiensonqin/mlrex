@@ -50,6 +50,7 @@ CAMLprim value mlpty_spawn(value shell, value cols, value rows) {
   /* parent: nonblocking master so the frame loop never stalls */
   int flags = fcntl(master, F_GETFL, 0);
   fcntl(master, F_SETFL, flags | O_NONBLOCK);
+  fcntl(master, F_SETFD, FD_CLOEXEC);
 
   pair = caml_alloc_tuple(2);
   Field(pair, 0) = Val_int(master);
@@ -60,9 +61,10 @@ CAMLprim value mlpty_spawn(value shell, value cols, value rows) {
 /* read available bytes, up to max; returns "" on EOF/EIO or would-block */
 CAMLprim value mlpty_read(value fd, value maxn) {
   CAMLparam2(fd, maxn);
+  CAMLlocal1(s);
   int n = Int_val(maxn);
   if (n > 65536) n = 65536;
-  value s = caml_alloc_string(n);
+  s = caml_alloc_string(n);
   ssize_t got = read(Int_val(fd), Bytes_val(s), n);
   if (got <= 0) {
     CAMLreturn(caml_copy_string(""));
@@ -87,10 +89,11 @@ CAMLprim value mlpty_eof(value fd) {
   CAMLreturn(Val_false);
 }
 
-CAMLprim value mlpty_write(value fd, value bytes) {
-  CAMLparam2(fd, bytes);
+CAMLprim value mlpty_write_from(value fd, value bytes, value offset) {
+  CAMLparam3(fd, bytes, offset);
   mlsize_t len = caml_string_length(bytes);
-  ssize_t off = 0;
+  ssize_t off = Long_val(offset);
+  if (off < 0 || (size_t)off > len) caml_invalid_argument("Pty.write_from");
   while (off < (ssize_t)len) {
     ssize_t w = write(Int_val(fd), Bytes_val(bytes) + off, len - off);
     if (w < 0) {
@@ -100,7 +103,11 @@ CAMLprim value mlpty_write(value fd, value bytes) {
     }
     off += w;
   }
-  CAMLreturn(Val_int(off));
+  CAMLreturn(Val_int(off - Long_val(offset)));
+}
+
+CAMLprim value mlpty_write(value fd, value bytes) {
+  return mlpty_write_from(fd, bytes, Val_int(0));
 }
 
 CAMLprim value mlpty_resize(value fd, value cols, value rows) {
@@ -117,7 +124,8 @@ CAMLprim value mlpty_resize(value fd, value cols, value rows) {
 CAMLprim value mlpty_child_status(value pid) {
   CAMLparam1(pid);
   int st = 0;
-  pid_t r = waitpid(Int_val(pid), &st, WNOHANG);
+  pid_t r;
+  do { r = waitpid(Int_val(pid), &st, WNOHANG); } while (r < 0 && errno == EINTR);
   if (r == 0) CAMLreturn(Val_int(0));
   if (r < 0) CAMLreturn(Val_int(1)); /* already reaped or error: treat as gone */
   CAMLreturn(Val_int(WIFEXITED(st) ? 1 : 2));

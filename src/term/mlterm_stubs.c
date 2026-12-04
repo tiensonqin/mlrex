@@ -70,8 +70,8 @@ extern int32_t ghostty_terminal_vt_write(uintptr_t t, uintptr_t ptr, uintptr_t l
 extern int32_t ghostty_terminal_grid_ref(uintptr_t t, g_point p, g_grid_ref *out);
 extern int32_t ghostty_grid_ref_graphemes(g_grid_ref *ref, uint32_t *buf, uintptr_t len, uintptr_t *n);
 extern int32_t ghostty_grid_ref_cell(g_grid_ref *ref, uint64_t *out);
+extern int32_t ghostty_cell_get(uint64_t cell, int32_t data, void *out);
 extern int32_t ghostty_grid_ref_style(g_grid_ref *ref, g_style *out);
-extern int32_t ghostty_terminal_scroll_viewport(uintptr_t t, void *v);
 
 /* mouse encoder API (opaque handles) */
 extern int32_t ghostty_mouse_encoder_new(uintptr_t alloc, uintptr_t *out);
@@ -224,7 +224,7 @@ CAMLprim value mlterm_title(value vt) {
   g_string s = {0, 0};
   ghostty_terminal_get(t->h, DATA_TITLE, (uintptr_t)&s);
   if (!s.ptr || !s.len) CAMLreturn(caml_copy_string(""));
-  CAMLreturn(caml_copy_string((const char *)s.ptr));
+  CAMLreturn(caml_alloc_initialized_string(s.len, (const char *)s.ptr));
 }
 
 CAMLprim value mlterm_pwd(value vt) {
@@ -233,7 +233,7 @@ CAMLprim value mlterm_pwd(value vt) {
   g_string s = {0, 0};
   ghostty_terminal_get(t->h, DATA_PWD, (uintptr_t)&s);
   if (!s.ptr || !s.len) CAMLreturn(caml_copy_string(""));
-  CAMLreturn(caml_copy_string((const char *)s.ptr));
+  CAMLreturn(caml_alloc_initialized_string(s.len, (const char *)s.ptr));
 }
 
 /* Cell reading: one row of the viewport into a flat array.
@@ -292,13 +292,12 @@ CAMLprim value mlterm_row(value vt, value vy) {
     st.size = sizeof(g_style);
     ghostty_grid_ref_style(&ref, &st);
 
-    /* wide flag from the packed cell */
+    /* Use the public selector, not bit offsets into Ghostty's packed cell. */
     uint64_t raw = 0;
-    ghostty_grid_ref_cell(&ref, &raw);
-    int wide = 0;
-    /* wide occupies bits per library layout; v0: treat all as narrow.
-       Wide-tail cells render as continuation anyway since their head
-       carries the glyph. */
+    int32_t wide = 0;
+    if (ghostty_grid_ref_cell(&ref, &raw) == 0)
+      ghostty_cell_get(raw, 3 /* GHOSTTY_CELL_DATA_WIDE */, &wide);
+    if (wide >= 2) utf8[0] = 0;
 
     int attrs = 0;
     if (st.bold) attrs |= 1;
@@ -356,6 +355,7 @@ typedef struct {
   int32_t _pad;
   uint64_t value[2];
 } g_scroll_viewport;
+extern void ghostty_terminal_scroll_viewport(uintptr_t t, g_scroll_viewport v);
 
 CAMLprim value mlterm_scroll(value vt, value tag, value rows) {
   CAMLparam3(vt, tag, rows);
@@ -365,7 +365,7 @@ CAMLprim value mlterm_scroll(value vt, value tag, value rows) {
   v._pad = 0;
   v.value[0] = (uint64_t)(int64_t)Int_val(rows);
   v.value[1] = 0;
-  ghostty_terminal_scroll_viewport(t->h, &v);
+  ghostty_terminal_scroll_viewport(t->h, v);
   CAMLreturn(Val_unit);
 }
 
@@ -432,6 +432,12 @@ CAMLprim value mlterm_mouse_encoder_create(value unit) {
   CAMLreturn(v);
 }
 
+CAMLprim value mlterm_mouse_tracking(value vt) {
+  bool tracking = false;
+  ghostty_terminal_get(Mlterm_val(vt)->h, 11 /* MOUSE_TRACKING */, (uintptr_t)&tracking);
+  return Val_bool(tracking);
+}
+
 /* encoder size context: size u64 @0, then 8 u32 fields (screen w/h,
    cell w/h, padding top/bottom/right/left) */
 typedef struct {
@@ -474,6 +480,8 @@ CAMLprim value mlterm_mouse_encode(value venc, value vt, value vaction, value vb
   /* populate the event */
   ghostty_mouse_event_set_action(m->ev, (int32_t)Int_val(vaction));
   int button = Int_val(vbutton);
+  bool pressed = Int_val(vaction) == 2 && button != 0;
+  ghostty_mouse_encoder_setopt(m->enc, 3 /* ANY_BUTTON_PRESSED */, &pressed);
   if (button == 0)
     ghostty_mouse_event_clear_button(m->ev);
   else

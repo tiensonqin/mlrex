@@ -5,13 +5,14 @@
    SurfacePosition 16B {x f64@0, y f64@8}
    Geometry 16B {columns u32@0, cell_width u32@4, padding_left u32@8, screen_height u32@12}
    Selection 64B {size u64@0, start GridRef@8, end GridRef@32, rectangle bool@56}
-   selectionFormatOptions 56B {size u64@0, emit i32@8, unwrap bool@12, trim bool@13, selection ptr@48? — see note} */
+   selectionFormatOptions 24B {size u64@0, emit i32@8, unwrap bool@12, trim bool@13, selection ptr@16} */
 #include <caml/mlvalues.h>
 #include <caml/alloc.h>
 #include <caml/memory.h>
 #include <caml/fail.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 typedef void *gh_term;
@@ -35,7 +36,11 @@ extern int ghostty_selection_gesture_event_new(uintptr_t alloc, void *out, int t
 extern int ghostty_selection_gesture_event_free(void *ev);
 extern int ghostty_selection_gesture_event_set(void *ev, int opt, const void *data);
 extern int ghostty_selection_gesture_event(void *g, gh_term t, void *ev, void *out_selection);
-extern int ghostty_terminal_selection_format_alloc(gh_term t, uintptr_t alloc, void *opts, void *out_ptr, void *out_len);
+typedef struct { uintptr_t size, node; uint16_t x, y; } grid_ref;
+typedef struct { uintptr_t size; grid_ref start, end; bool rectangle; } selection;
+typedef struct { uintptr_t size; int32_t emit; bool unwrap, trim; selection *sel; } format_opts;
+extern int ghostty_terminal_selection_format_alloc(gh_term t, uintptr_t alloc, format_opts opts, void *out_ptr, void *out_len);
+extern void ghostty_free(uintptr_t alloc, void *ptr, uintptr_t len);
 
 /* a gesture bundle: the gesture plus its reusable event objects */
 typedef struct {
@@ -92,15 +97,6 @@ CAMLprim value mlsel_gesture_create(value unit) {
   CAMLreturn((value)caml_copy_nativeint((intnat)b));
 }
 
-/* ghostty may retain the ref pointer beyond the call: copy the OCaml
-   bytes into stable C memory first (leaks 24 bytes per call — bounded
-   in practice by gesture count, acceptable for now) */
-static void *stable_ref(value refb) {
-  void *m = malloc(24);
-  memcpy(m, Bytes_val(refb), 24);
-  return m;
-}
-
 /* press/drag/release: each returns the current selection as a 64-byte
    OCaml bytes (all-zero size field when there is none). */
 
@@ -129,7 +125,7 @@ CAMLprim value mlsel_press(value gest, value term, value refb, value x, value y,
   ghostty_selection_gesture_event_set(b->press, 0, b->refbuf);  /* ref */
   ghostty_selection_gesture_event_set(b->press, 1, b->pos);     /* position */
   ghostty_selection_gesture_event_set(b->press, 3, &b->time_ns);/* time */
-  return run_event(b, b->press, t);
+  CAMLreturn(run_event(b, b->press, t));
 }
 CAMLprim value mlsel_press_bytecode(value *argv, int argn) {
   return mlsel_press(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5]);
@@ -150,7 +146,7 @@ CAMLprim value mlsel_drag(value gest, value term, value refb, value x, value y,
   ghostty_selection_gesture_event_set(b->drag, 1, b->pos);
   ghostty_selection_gesture_event_set(b->drag, 8, b->geo);
   ghostty_selection_gesture_event_set(b->drag, 7, &b->rect);
-  return run_event(b, b->drag, t);
+  CAMLreturn(run_event(b, b->drag, t));
 }
 CAMLprim value mlsel_drag_bytecode(value *argv, int argn) {
   return mlsel_drag(argv[0], argv[1], argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], argv[8]);
@@ -162,20 +158,14 @@ CAMLprim value mlsel_release(value gest, value term, value refb) {
   gh_term t = (gh_term)mlterm_ghostty_handle(term);
   memcpy(b->refbuf, Bytes_val(refb), 24);
   ghostty_selection_gesture_event_set(b->release, 0, b->refbuf);
-  return run_event(b, b->release, t);
+  CAMLreturn(run_event(b, b->release, t));
 }
 
 /* copy the selection as text: empty string when there is none. */
-CAMLprim value mlsel_format(value term) {
-  CAMLparam1(term);
+static value format(gh_term t, selection *sel) {
+  CAMLparam0();
   CAMLlocal1(out);
-  gh_term t = (gh_term)mlterm_ghostty_handle(term);
-  unsigned char opts[56];
-  memset(opts, 0, sizeof opts);
-  *(uint64_t *)(opts + 0) = 56;
-  *(int32_t *)(opts + 8) = 0;   /* emit: plain text — verify enum at integration */
-  *(uint8_t *)(opts + 12) = 0;  /* unwrap */
-  *(uint8_t *)(opts + 13) = 1;  /* trim trailing whitespace per line */
+  format_opts opts = { .size = sizeof opts, .unwrap = true, .trim = true, .sel = sel };
   void *buf = NULL;
   uintptr_t len = 0;
   int rc = ghostty_terminal_selection_format_alloc(t, 0, opts, &buf, &len);
@@ -184,7 +174,23 @@ CAMLprim value mlsel_format(value term) {
   } else {
     out = caml_alloc_string(len);
     memcpy(Bytes_val(out), buf, len);
-    free(buf);
   }
+  if (buf) ghostty_free(0, buf, len);
   CAMLreturn(out);
+}
+
+CAMLprim value mlsel_format(value term) {
+  return format(mlterm_ghostty_handle(term), NULL);
+}
+
+/* Resolve absolute SCREEN points immediately before copying: grid refs are
+   only valid until the next terminal mutation. No viewport changes needed. */
+CAMLprim value mlsel_screen_text(value term, value sx, value sy, value ex, value ey) {
+  gh_term t = mlterm_ghostty_handle(term);
+  selection s = { .size = sizeof s, .start.size = sizeof(grid_ref), .end.size = sizeof(grid_ref) };
+  gh_point_val a = { .tag = 2, .x = Int_val(sx), .y = Int_val(sy) };
+  gh_point_val b = { .tag = 2, .x = Int_val(ex), .y = Int_val(ey) };
+  if (ghostty_terminal_grid_ref(t, a, &s.start) || ghostty_terminal_grid_ref(t, b, &s.end))
+    return caml_copy_string("");
+  return format(t, &s);
 }

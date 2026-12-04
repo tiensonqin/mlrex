@@ -55,6 +55,12 @@ let mods_of_keymod km =
       alt = km land Sdl.Kmod.alt <> 0;
       meta = km land Sdl.Kmod.gui <> 0 }
 
+let terminal_mods (m : Input.mods) =
+  Terminal_app.{ ctrl = m.ctrl; shift = m.shift; alt = m.alt; meta = m.meta }
+
+let terminal_button : Input.mouse_button -> int = function
+  | Left -> 1 | Right -> 2 | Middle -> 3 | Other _ -> 0
+
 (* One SDL event → at most one backend-neutral input. Window and
    display events are handled (and routed) in [handle_window_event] /
    [drain_events] before this is called, so the Window_event arm here
@@ -77,7 +83,7 @@ let input_of_event e =
     (if !raw_log then Printf.eprintf "RAW motion %.0f %.0f\n%!" motion.x motion.y);
     Some (Move (motion.x, motion.y))
   | Mouse_button_down button ->
-    Printf.eprintf "RAW btn-down %.0f %.0f\n%!" button.x button.y;
+    (if !raw_log then Printf.eprintf "RAW btn-down %.0f %.0f\n%!" button.x button.y);
     
     Some (Button_down (button.x, button.y, Input.button_of_sdl button.button,
                        button.clicks, mods_of_keymod (Sdl.get_mod_state ())))
@@ -136,6 +142,7 @@ type drv = {
   app : (Terminal_app.model, Terminal_app.action) Lui_app.reducer_app;
   a11y : Lui_a11y.t;
   mutable drop_seen : int;
+  mutable suppress_text : bool;
   reqs_seen : (string, int) Hashtbl.t;
   checksum : Checksum.t;
   mutable frame : int;
@@ -161,6 +168,7 @@ let prefer_metal = ref false
 let frames_target : int option ref = ref None
 let iter_no = ref 0
 let blink_phase = ref 0
+let last_drag_tick = ref 0.
 let boot_t0 = ref (Unix.gettimeofday())
 let inject_fired = ref false
 (* Model actions the macOS shell layer queues out-of-band (menu-bar
@@ -248,10 +256,7 @@ let rec apply_actions (s : surf) acts =
            Input.Paste into the same window (interactive only —
            headless never types Cmd-V) *)
         (match if !headless then None else Lui_shell.clipboard_read () with
-         | Some text ->
-           apply_actions s (Multi.dispatch s (Input.Paste text));
-           (* terminals paste into the shell, not the element tree *)
-           ignore (Lui_app.send s.driver.app (Terminal_app.Typed text))
+         | Some text -> apply_actions s (Multi.dispatch s (Input.Paste text))
          | None -> ())
       | Resize_host _ ->
         let dw, dh = drawable s in
@@ -776,7 +781,7 @@ let open_window ~title ~idx =
     { sdl = !win; gctx_cell; gl_live_cell; vsync; blit_cell; metal;
       display_link = false;
       popups = Lui_blit.Popups.create ();
-      renderer_cell; app; a11y; drop_seen = 0;
+      renderer_cell; app; a11y; drop_seen = 0; suppress_text = false;
       reqs_seen = Hashtbl.create 8; checksum = Checksum.create ();
       frame = 0;
       stats = { frames = 0; acc_ms = 0.; min_ms = 1e9; max_ms = 0. };
@@ -837,6 +842,8 @@ let handle_window_event e =
     (match change with
      | Resized ->
        Multi.apply_logical_size s ~w ~h;
+       Terminal_app.window_px := (w, h);
+       ignore (Lui_app.send s.driver.app Terminal_app.Tick);
        apply_actions s (Multi.dispatch s (Input.Resize (w, h)))
      | Pixel_size_changed | Display_scale_changed | Display_changed | Moved -> refresh_scale s
      | Close_requested -> close_window id
@@ -845,14 +852,54 @@ let handle_window_event e =
      | Shown | Restored -> Frame.set_visibility s.driver.sched Frame.Shown
      | Exposed -> Frame.request_frame s.driver.sched
      | Focus_gained -> Multi.set_focused windows id
-     | Focus_lost -> if Multi.focused windows = id then Multi.clear_focus windows
+     | Focus_lost ->
+       Terminal_app.cancel_drag ();
+       if Multi.focused windows = id then Multi.clear_focus windows
      | Other_window _ -> ())
   | _ -> ()
 
+let key_name : Input.key -> string = function
+  | Return -> "return" | Escape -> "escape" | Backspace -> "backspace"
+  | Delete -> "delete" | Tab -> "tab" | Space -> " "
+  | Arrow_left -> "left" | Arrow_right -> "right" | Arrow_up -> "up" | Arrow_down -> "down"
+  | Home -> "home" | End -> "end" | Page_up -> "pageup" | Page_down -> "pagedown"
+  | Other n ->
+    (match Input.char_of_scancode n with
+     | Some c -> String.make 1 c
+     | None -> match n with
+       | 45 | 86 -> "-" | 46 | 103 -> "=" | 87 -> "+" | 98 -> "0"
+       | _ -> "")
+
+let handle_input (s : surf) input =
+  Ui.tick_scrollbars s.ui ~now_ms:(surface_time_s s *. 1000.);
+  let send a = ignore (Lui_app.send s.driver.app a) in
+  let model = Lui_app.model s.driver.app in
+  (* Only one consumer per event: e.g. generic editable-field Cmd-V
+     must not paste unbracketed bytes in addition to the terminal paste. *)
+  match input with
+  | (Input.Button_up _ | Button_down _ | Move _ | Wheel_mods _) when model.palette_open ->
+    apply_actions s (Multi.dispatch s input)
+  | Input.Button_up (x, y, button, mods) ->
+    List.iter send (Terminal_app.win_mouse_up x y ~button:(terminal_button button) ~mods:(terminal_mods mods))
+  | Input.Button_down (x, y, button, clicks, mods) ->
+    List.iter send (Terminal_app.win_mouse_down x y ~clicks ~button:(terminal_button button) ~mods:(terminal_mods mods))
+  | Input.Move (x, y) ->
+    let mods = terminal_mods (mods_of_keymod (Sdl.get_mod_state ())) in
+    List.iter send (Terminal_app.win_mouse_move x y ~mods)
+  | Input.Wheel_mods (dx, dy, mods) -> List.iter send (Terminal_app.win_wheel dx dy (terminal_mods mods))
+  | Input.Text_input text -> if not s.driver.suppress_text then send (Terminal_app.Typed text)
+  | Input.Key_down (_, _, true) when s.driver.suppress_text -> ()
+  | Input.Key_down (key, mods, _) ->
+    let exited = model.menu = None && not model.palette_open &&
+      Option.exists (fun (rt : Terminal_app.pane_rt) -> not rt.alive) (Terminal_app.active_pane_rt model) in
+    s.driver.suppress_text <- exited;
+    if exited then send Terminal_app.Close_pane else
+    let name = key_name key in
+    if name <> "" then send (Terminal_app.Key (name, terminal_mods mods))
+  | _ -> apply_actions s (Multi.dispatch s input)
+
 (* One SDL event, routed: process-global events apply everywhere,
-   window-tagged events go to their surface. An event that woke a
-   [Sdl.wait_event_timeout] sleep goes through here too — a wake is
-   just a slower first poll. *)
+   window-tagged events go to their surface. *)
 let handle_sdl_event e =
   match (Sdl.Event.value e).kind with
   | Sdl.Event.Render_reset -> Multi.iter windows (fun s -> demote s "SDL render reset")
@@ -871,63 +918,68 @@ let handle_sdl_event e =
             !routed)
       | None -> Multi.find_focused windows, e in
     (match target, input_of_event e with
-     | Some s, Some input ->
-       Ui.tick_scrollbars s.ui ~now_ms:(surface_time_s s *. 1000.);
-       apply_actions s (Multi.dispatch s input);
-       (* Terminal input: typed text and special keys go to the PTY.
-           Letters/printables arrive as Text_input; named keys map to
-           their terminal byte sequences in the app's Key action. *)
-       (match input with
-        | Input.Button_up (bx, by, _, _) ->
-          List.iter (fun a -> ignore (Lui_app.send s.driver.app a))
-            (Terminal_app.win_mouse_up bx by)
-        | Input.Button_down (bx, by, _, clicks, _) ->
-          List.iter (fun a -> ignore (Lui_app.send s.driver.app a))
-            (Terminal_app.win_mouse_down bx by ~clicks)
-        | Input.Move (mx, my) ->
-          Terminal_app.mouse_xy := (mx, my);
-          List.iter (fun a -> ignore (Lui_app.send s.driver.app a))
-            (Terminal_app.win_mouse_move mx my)
-        | Input.Wheel_mods (_, dy, _) ->
-          (* scrollback: SDL +y means content-up, i.e. back in history *)
-          ignore (Lui_app.send s.driver.app (Terminal_app.Scroll_rows (int_of_float dy)))
-        | Input.Text_input text ->
-          ignore (Lui_app.send s.driver.app (Terminal_app.Typed text))
-        | Input.Key_down (key, mods, _repeat) ->
-          let name = match key with
-            | Input.Return -> "return"
-            | Input.Escape -> "escape"
-            | Input.Backspace -> "backspace"
-            | Input.Delete -> "delete"
-            | Input.Tab -> "tab"
-            | Input.Space -> " "
-            | Input.Arrow_left -> "left"
-            | Input.Arrow_right -> "right"
-            | Input.Arrow_up -> "up"
-            | Input.Arrow_down -> "down"
-            | Input.Home -> "home"
-            | Input.End -> "end"
-            | Input.Page_up -> "pageup"
-            | Input.Page_down -> "pagedown"
-            | Input.Other n ->
-              (match Input.char_of_scancode n with
-               | Some c -> String.make 1 c
-               | None ->
-                 (* Input.char_of_scancode covers letters and digits only;
-                    terminal accelerators also need the punctuation keys and
-                    their keypad equivalents (SDL/USB scancodes). *)
-                 (match n with
-                  | 45 | 86 -> "-"   (* minus, keypad minus *)
-                  | 46 | 103 -> "="  (* equals, keypad equals *)
-                  | 87 -> "+"        (* keypad plus *)
-                  | 98 -> "0"        (* keypad zero *)
-                  | _ -> ""))
-          in
-          if name <> "" then
-            ignore (Lui_app.send s.driver.app
-                      (Terminal_app.Key (name, Terminal_app.{ ctrl = mods.Input.ctrl; shift = mods.Input.shift; meta = mods.Input.meta; alt = mods.Input.alt })))
+     | Some s, Some input -> handle_input s input
+     | _ -> ())
+
+(* Geometry diagnostics and synthetic inputs exercise the same router as SDL.
+   "inspect" and "probe" explicitly opt into logging terminal content. *)
+let script_input (s : surf) action =
+  let m = Lui_app.model s.driver.app in
+  let send a = ignore (Lui_app.send s.driver.app a) in
+  let input = handle_input s in
+  let mods = Input.mods_none in
+  match String.split_on_char ':' action with
+  | ["wait"] -> if !headless then Unix.sleepf 0.05
+  | ["inspect"] ->
+    let t = Terminal_app.active_tab m in
+    log "inspect active=%d focus=%d tabs=%d menu=%b zoom=%d" m.active t.focus
+      (List.length m.tabs) (m.menu <> None) t.zoomed_pane;
+    log "cursor=%s" !(Terminal_app.cursor_shape);
+    let store = Lui_host.store s.host and sc = Multi.scale s in
+    Lui_store.iter_preorder store (fun id ->
+      match Lui_store.string_prop store id "accessibility-identifier" with
+      | None -> ()
+      | Some name ->
+        let r = Rects.get s.rects id in
+        log "rect %s %.1f %.1f %.1f %.1f" name (r.x /. sc) (r.y /. sc) (r.w /. sc) (r.h /. sc));
+    Option.iter (fun (rt : Terminal_app.pane_rt) ->
+      let total, top, len = Mlterm.scrollbar rt.term in
+      log "screen total=%d top=%d rows=%d alive=%b" total top len rt.alive;
+      log "selection=%S" (Terminal_app.sel_text rt)) (Terminal_app.active_pane_rt m)
+  | ["probe"; prefix] ->
+    let store = Lui_host.store s.host and sc = Multi.scale s in
+    Lui_store.iter_preorder store (fun id ->
+      match Lui_store.string_prop store id "text" with
+      | Some txt when String.starts_with ~prefix txt ->
+        let r = Rects.get s.rects id in
+        log "probe %S %.1f %.1f %.1f %.1f" (String.trim txt)
+          (r.x /. sc) (r.y /. sc) (r.w /. sc) (r.h /. sc)
+      | _ -> ())
+  | ["cmd"; key] when String.length key = 1 ->
+    let c = key.[0] in
+    let sc = if c >= '1' && c <= '9' then 30 + Char.code c - Char.code '1'
+      else if c = '0' then 39 else 4 + Char.code c - Char.code 'a' in
+    input (Input.Key_down (Input.key_of_sdl_scancode sc, {mods with meta = true}, false))
+  | ["enter"] -> input (Input.Key_down (Return, mods, false))
+  | ["escape"] -> input (Input.Key_down (Escape, mods, false))
+  | ["rename"] -> send Terminal_app.Rename_tab
+  | "type" :: text -> input (Input.Text_input (String.concat ":" text))
+  | ["wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, mods))
+  | [kind; xs; ys] ->
+    (match float_of_string_opt xs, float_of_string_opt ys with
+     | Some x, Some y ->
+       (match kind with
+        | "press" | "double" | "right" | "shift-press" | "cmd-press" ->
+          input (Input.Button_down (x, y, (if kind = "right" then Right else Left),
+            (if kind = "double" then 2 else 1),
+            {mods with shift = kind = "shift-press"; meta = kind = "cmd-press"}))
+        | "cmd-move" -> List.iter send (Terminal_app.win_mouse_move x y ~mods:(terminal_mods {mods with meta=true}))
+        | "move" -> input (Input.Move (x, y))
+        | "up" -> input (Input.Button_up (x, y, Left, mods))
+        | "right-up" -> input (Input.Button_up (x, y, Right, mods))
         | _ -> ())
      | _ -> ())
+  | _ -> ()
 
 let drain_events e =
   (* Shell-queued model actions go to the focused window (falling back
@@ -951,6 +1003,8 @@ let () =
          let w, h = Sdl.get_window_size s.driver.sdl in
          let dw, dh = drawable s in
          if dw <> s.Multi.drawable_w || dh <> s.Multi.drawable_h then begin
+           Terminal_app.window_px := (w, h);
+           ignore (Lui_app.send s.driver.app Terminal_app.Tick);
            Multi.apply_logical_size s ~w ~h;
            apply_actions s (Multi.dispatch s (Input.Resize (w, h)));
            ignore (tick ~live_resize:true s ~t0:(perf_s ()))
@@ -1004,8 +1058,18 @@ let () =
     exit 2
   | Ok c ->
   cfg := c;
+  Terminal_app.window_px := (c.width, c.height);
   headless := Option.is_some c.headless_frames;
-  if !headless then Unix.putenv "SDL_VIDEODRIVER" "dummy";
+  if !headless then begin
+    Unix.putenv "SDL_VIDEODRIVER" "dummy";
+    let clipboard = ref None in
+    Terminal_app.desktop := {
+      clipboard_read = (fun () -> !clipboard);
+      clipboard_write = (fun text -> clipboard := Some text; true);
+      set_cursor = ignore; confirm_uri = (fun _ -> false);
+      launch_uri = (fun uri -> log "link request %S" uri);
+    }
+  end;
   (* Renderer selection on macOS: Metal is preferred, GL on request
      (LUI_GPU=gl|opengl) or as fallback, CPU on LUI_GPU=0|cpu. *)
   let env = try Sys.getenv "LUI_GPU" with Not_found -> "" in
@@ -1054,7 +1118,13 @@ let () =
     drain_events e;
     (* Terminal pump: drain the shell's output into the ghostty model,
        then nudge the app so reactive rows re-render. *)
-    let pumped = Terminal_app.pump_global () in
+    let pumped = Terminal_app.pump_global ?frame_dt:(if !headless then Some (1. /. 60.) else None) () in
+    let pumped =
+      let now = if !headless then float !iter_no /. 60. else t0 in
+      if now -. !last_drag_tick < 0.25 then pumped else begin
+        last_drag_tick := now;
+        if Terminal_app.auto_scroll_tick () then pumped + 1 else pumped
+      end in
     (match Terminal_app.take_pending_collapse () with
      | Some pid ->
        Multi.iter windows (fun s ->
@@ -1099,7 +1169,7 @@ let () =
            (match Multi.first windows with
             | Some st -> ignore (Lui_app.send st.driver.app a)
             | None -> ())
-         | None -> ()
+         | None -> Option.iter (fun st -> script_input st (List.nth actions idx)) (Multi.first windows)
        end
      | _ -> ());
     if !headless && !iter_no = 1 then begin
@@ -1130,7 +1200,7 @@ let () =
                ~host_wants_frame:false
                ~now_ms));
     incr iter_no;
-    if !iter_no = 2 then Mlwin.unify ();
+    if !iter_no = 2 && not !headless then Mlwin.unify ();
     (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
      if phase <> !blink_phase then begin
        blink_phase := phase;

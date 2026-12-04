@@ -5,6 +5,9 @@ screenshots `/tmp/rex-gorex-audit-shots/`), gorex source
 (`/Users/devin/repos/gorex`), and mlrex code. Every item verified or
 explicitly marked unverified.
 
+This is the original audit. For the implemented Wave 2/3 behaviors, including
+current shortcuts, geometry and regression checks, see [API migrations](api-migrations.md).
+
 Legend: **[lui]** = framework-layer capability to build into lui ·
 **[app]** = mlrex application-layer work · **[bug]** = defect, not a feature gap
 

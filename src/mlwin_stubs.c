@@ -163,3 +163,24 @@ CAMLprim value mlwin_set_cursor(value name) {
   if (cur) ((void (*)(id, SEL))objc_msgSend)(cur, sel_registerName("set"));
   return Val_unit;
 }
+
+/* An OSC8 label can conceal a local file or a custom-scheme handler.
+   Show the actual target before handing such a URI to Launch Services. */
+CAMLprim value mlwin_confirm_open_uri(value uri) {
+  id (*msg)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+  id (*string)(id, SEL, const char *) = (id (*)(id, SEL, const char *))objc_msgSend;
+  void (*set)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+  id (*add)(id, SEL, id) = (id (*)(id, SEL, id))objc_msgSend;
+  id strings = (id)objc_getClass("NSString");
+  SEL utf8 = sel_registerName("stringWithUTF8String:");
+  id target = string(strings, utf8, String_val(uri));
+  if (!target) return Val_false;
+  id alert = msg((id)objc_getClass("NSAlert"), sel_registerName("new"));
+  set(alert, sel_registerName("setMessageText:"), string(strings, utf8, "Open this terminal link?"));
+  set(alert, sel_registerName("setInformativeText:"), target);
+  add(alert, sel_registerName("addButtonWithTitle:"), string(strings, utf8, "Cancel"));
+  add(alert, sel_registerName("addButtonWithTitle:"), string(strings, utf8, "Open"));
+  long result = ((long (*)(id, SEL))objc_msgSend)(alert, sel_registerName("runModal"));
+  ((void (*)(id, SEL))objc_msgSend)(alert, sel_registerName("release"));
+  return Val_bool(result == 1001); /* NSAlertSecondButtonReturn */
+}

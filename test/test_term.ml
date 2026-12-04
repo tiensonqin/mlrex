@@ -12,4 +12,32 @@ let () =
   Array.iteri (fun i c ->
     if c.Mlterm.text <> " " && i < 10 then
       Printf.printf "  cell%d text=%S fg_tag=%d fg=%x attrs=%d\n" i c.text c.fg_tag c.fg c.attrs) row1;
-  print_endline "OK"
+  let t = Mlterm.create ~cols:12 ~rows:3 in
+  let write s = Mlterm.write t (Bytes.of_string s) in
+  write "zero\r\none\r\ntwo\r\n三四Z\r\nfour";
+  let total, offset, len = Mlterm.scrollbar t in
+  assert ((total, offset, len) = (5, 2, 3));
+  let r = Mlterm.row t 1 in
+  assert (Array.map (fun c -> c.Mlterm.wide) (Array.sub r 0 5) = [|1;2;1;2;0|]);
+  assert (r.(1).text = "" && r.(4).text = "Z");
+  Mlterm.scroll_delta t (-1);
+  assert (Mlterm.scrollbar t = (5, 1, 3));
+  assert (Mlterm.screen_text t 0 1 4 3 = "one\ntwo\n三四Z");
+  assert (Mlterm.scrollbar t = (5, 1, 3));
+  Mlterm.scroll_bottom t;
+  assert (Mlterm.scrollbar t = (5, 2, 3));
+  assert (Mlterm.paste_text t "a\nb" = "a\nb");
+  write "\x1b[?2004h";
+  assert (Mlterm.paste_text t "a\nb" = "\x1b[200~a\nb\x1b[201~");
+  let enc = Mlterm.mouse_encoder_create () in
+  let mouse action button x = Mlterm.mouse_encode enc t ~action ~button ~x ~y:1 ~mods:0 in
+  assert (not (Mlterm.mouse_tracking t) && mouse 0 1 1 = "");
+  write "\x1b[?1002h\x1b[?1006h";
+  assert (Mlterm.mouse_tracking t);
+  assert (mouse 0 1 1 = "\x1b[<0;2;2M");
+  assert (mouse 2 1 2 = "\x1b[<32;3;2M");
+  assert (mouse 1 1 2 = "\x1b[<0;3;2m");
+  assert (mouse 0 4 2 = "\x1b[<64;3;2M");
+  write "\r\x1b]8;;https://example.org\x07link\x1b]8;;\x07";
+  assert (Mlterm.hyperlink_uri t ~x:1 ~y:2 = "https://example.org");
+  print_endline "OK: absolute scrollback, CJK grid, paste, mouse reports and OSC8"

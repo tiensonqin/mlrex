@@ -12,7 +12,7 @@ type t
 
 type cell = {
   text : string;
-  wide : int;
+  wide : int; (* 0 narrow, 1 double-width glyph, 2 tail, 3 wrap spacer *)
   fg_tag : int; (* 0 none, 1 palette, 2 rgb *)
   fg : int; (* palette index, or 0xRRGGBB when rgb *)
   bg_tag : int;
@@ -51,6 +51,7 @@ let row t y =
 type mouse_encoder
 
 external mouse_encoder_create : unit -> mouse_encoder = "mlterm_mouse_encoder_create"
+external mouse_tracking : t -> bool = "mlterm_mouse_tracking"
 
 (* action: 0 press, 1 release, 2 motion. button: 0 none, 1 left,
    2 right, 3 middle, 4 wheel-up, 5 wheel-down (GhosttyMouseButton).
@@ -62,6 +63,12 @@ external mouse_encode :
 (* true when the application enabled bracketed paste mode (2004):
    pasted text must then be wrapped in ESC[200~ ... ESC[201~ *)
 external bracketed_paste : t -> bool = "mlterm_bracketed_paste"
+
+let paste_text t text =
+  if bracketed_paste t then
+    (* Never let a pasted ESC end the bracket early. *)
+    "\x1b[200~" ^ String.concat "" (String.split_on_char '\x1b' text) ^ "\x1b[201~"
+  else text
 
 (* the OSC8 hyperlink URI of viewport cell (x,y), or "" when none *)
 external hyperlink_uri : t -> x:int -> y:int -> string = "mlterm_hyperlink_uri"
@@ -76,6 +83,7 @@ external press_raw : nativeint -> t -> bytes -> float -> float -> int64 -> bytes
 external drag_raw : nativeint -> t -> bytes -> float -> float -> int -> int -> int -> int -> bytes = "mlsel_drag_bytecode" "mlsel_drag"
 external release_raw : nativeint -> t -> bytes -> bytes = "mlsel_release"
 external format_selection : t -> string = "mlsel_format"
+external screen_text : t -> int -> int -> int -> int -> string = "mlsel_screen_text"
 
 (* decode a selection blob: (startx,starty,endx,endy) option — none when empty *)
 let decode_selection (b : bytes) : (int * int * int * int) option =
