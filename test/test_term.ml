@@ -46,6 +46,18 @@ let () =
   write "\x1b]9;ready\x07";
   assert (Mlterm.take_effects t = ("","","ready"));
   assert (Mlterm.take_effects t = ("","",""));
+  (* Reading a nearly empty viewport should allocate chiefly the row
+     arrays, not a string and seven-field record for every padded cell. *)
+  let sparse = Mlterm.create ~cols:120 ~rows:40 in
+  Mlterm.write sparse (Bytes.of_string "x\x1b[41;4m \x1b[0m y");
+  let first = Mlterm.row sparse 0 in
+  assert (first.(0).text = "x" && first.(3).text = "y");
+  assert (first.(1).text = " " && first.(1).bg_tag = 1 && first.(1).bg = 1
+          && first.(1).attrs land 4 <> 0);
+  assert (first.(2).text = " " && first.(2).bg_tag = 0 && first.(2).attrs = 0);
+  let before = Gc.allocated_bytes () in
+  for y = 0 to 39 do ignore (Sys.opaque_identity (Mlterm.row sparse y)) done;
+  assert (Gc.allocated_bytes () -. before < 100_000.);
   let history = Mlterm.create ~cols:80 ~rows:24 in
   Mlterm.set_scrollback_lines history 16;
   for _ = 1 to 3000 do Mlterm.write history (Bytes.of_string "text\r\n") done;

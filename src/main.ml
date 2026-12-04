@@ -132,7 +132,8 @@ type drv = {
   mutable sdl : Sdl.window;
   gctx_cell : Sdl.gl_context option ref;
   gl_live_cell : bool ref;
-  vsync : bool;
+  mutable vsync : bool;
+  mutable rate_limited : bool; (* the display's swap rate exceeds our target *)
   blit_cell : Lui_blit.t option ref;
   popups : Lui_blit.Popups.t;
   mutable metal : Lui_metal.t option;
@@ -146,11 +147,16 @@ type drv = {
   checksum : Checksum.t;
   mutable frame : int;
   stats : stats;
-  presentations : Presentation_meter.t option;
+  presentations : (Presentation_meter.t * Presentation_meter.t) option;
+  mutable published_model : Terminal_app.model;
+  mutable content_dirty : bool;
+  mutable spring_time : float option;  (* starts on activation, not at the last idle paint *)
+  mutable fallback_slot_ms : float option;
   idx : int;                   (* registry/log index, 0-based *)
   sched : Frame.t;             (* frame scheduler: dirty → deadline → present *)
   asm : Assembly.t;            (* shared host assembly *)
-  caret_rect : unit -> Lui_scene.rect;
+  mutable ime_area : (int * int * int * int) option;
+  mutable ime_cancelled_through : int64;
 }
 
 type surf = drv Multi.surface
@@ -162,6 +168,11 @@ let windows : drv Multi.t = Multi.create ()
 let quit = ref false
 let cfg = ref default_config
 let headless = ref false
+(* Test clock only. Interactive windows always use real display time. *)
+let simulated_dt = lazy (
+  let hz = match Option.bind (Sys.getenv_opt "MLREX_HEADLESS_HZ") int_of_string_opt with
+    | Some hz when hz > 0 && hz <= 120 -> hz | _ -> 60 in
+  1. /. float hz)
 let use_cpu = ref false
 let prefer_metal = ref false
 let frames_target : int option ref = ref None
@@ -179,7 +190,7 @@ let pending : Terminal_app.action Queue.t = Queue.create ()
 (* ---------- per-window helpers ---------- *)
 
 let surface_time_s (s : surf) =
-  if !headless then float s.driver.frame /. 60. else perf_s ()
+  if !headless then float s.driver.frame *. Lazy.force simulated_dt else perf_s ()
 
 (* Router and dock handoff use the last painted frame, not the spring
    target. Native rects are device pixels; SDL events are logical points. *)
@@ -196,53 +207,85 @@ let drawable (s : surf) =
   | 0, 0 -> (s.Multi.logical_w, s.Multi.logical_h)
   | d -> d
 
-let set_ime_rect (s : surf) (r : Lui_scene.rect) =
-  let sc = Multi.scale s in
-  let field = Rects.get s.Multi.rects (Ui.focused s.Multi.ui) in
-  let x = int_of_float (Float.min field.Lui_scene.x r.Lui_scene.x /. sc) in
-  let cursor = int_of_float (r.Lui_scene.x /. sc) - x in
-  Sdl.set_text_input_area s.driver.sdl
-    (Some
-       (Sdl.Rect.create
-          ~x
-          ~y:(int_of_float (r.Lui_scene.y /. sc))
-          ~w:(max (cursor + 1) (int_of_float (field.Lui_scene.w /. sc)))
-          ~h:(max 1 (int_of_float (r.Lui_scene.h /. sc)))))
-    ~cursor
+let keyboard_focus (s : surf) =
+  !headless || Int64.logand (Sdl3.Sdl.Window.get_flags s.driver.sdl)
+    Sdl3.Sdl.window_input_focus <> 0L
 
-let start_ime window store id =
-  let kind = kind_name store id in
-  if Sdl.is_text_input_active window then Sdl.stop_text_input window;
-  Sdl.start_text_input ~multiline:(kind = "textarea") ~secure:(kind = "secure-field") window
+let clear_preedit (s : surf) =
+  if (Lui_app.model s.driver.app).preedit <> None then begin
+    ignore (Lui_app.send s.driver.app (Terminal_app.Preedit ""));
+    (* Drop text already in the SDL queue for the previous target, not the
+       next genuine text-only commit (dictation/IME need no raw keydown). *)
+    s.driver.ime_cancelled_through <- Sdl.get_ticks_ns ()
+  end
 
-(* Re-read a window's drawable size and backing scale: on [Moved] the
-   window may have crossed onto a monitor with a different scale, on
-   display events anything may have changed. Cheap and idempotent —
-   [apply_drawable] only acts when the values differ. *)
-(* The monitor's reported refresh rate for the display a surface sits
-   on; 0 when the OS declines to say (the scheduler keeps its previous
-   rate then — [Frame.set_refresh_hz] ignores non-positive input). *)
-let refresh_hz_of (s : surf) =
-  if s.Multi.display <= 0 then 0.
-  else
-    match Sdl.display_refresh_rate s.Multi.display with
-    | Ok hz -> hz
-    | Error _ -> 0.
+let check_preedit_owner (s : surf) =
+  let m = Lui_app.model s.driver.app in
+  match m.preedit with
+  | Some (owner, _) when owner <> Terminal_app.text_target m ->
+    (* SDL_ClearComposition is a no-op on Cocoa. Recreate its field editor
+       only when switching away from an actual marked session. *)
+    if keyboard_focus s then begin
+      Sdl.stop_text_input s.driver.sdl;
+      Sdl.start_text_input s.driver.sdl
+    end;
+    clear_preedit s
+  | _ -> ()
+
+let update_ime_area ?(force=false) (s : surf) =
+  check_preedit_owner s;
+  (* Cocoa shares one field editor across windows. A PTY in a background
+     window may redraw, but must not reposition the foreground candidate. *)
+  if keyboard_focus s then begin
+    let d = s.driver in
+    (* Start on creation/gain, never on behalf of a background window.
+       Subsequent SDL keyboard-focus changes reattach the Cocoa client. *)
+    if force && not (Sdl.is_text_input_active d.sdl) then Sdl.start_text_input d.sdl;
+    let area = Terminal_app.ime_area (Lui_app.model d.app) ~lookup:(panel_rect s) in
+    if force || area <> d.ime_area then begin
+      (* Cocoa uses the rect itself, not SDL's separate cursor offset. *)
+      Sdl.set_text_input_area d.sdl
+        (Option.map (fun (x,y,w,h) -> Sdl.Rect.create ~x ~y ~w ~h) area) ~cursor:0;
+      d.ime_area <- area;
+      if not !headless && (Lui_app.model d.app).preedit <> None then
+        match Sdl.native_handle d.sdl with
+        | Some (Cocoa_window nswindow) -> Mlwin.invalidate_ime_coordinates nswindow
+        | _ -> ()
+    end
+  end
+
+(* Prefer the actual display mode. If neither API reports a rate, keep
+   the previous target (Frame's initial unknown-display fallback is 60). *)
+let update_refresh (s : surf) =
+  let mode = if s.Multi.display <= 0 then 0. else
+    Result.value ~default:0. (Sdl.display_refresh_rate s.Multi.display) in
+  let hz = if mode > 0. then mode else
+    match Sdl.native_handle s.driver.sdl with
+    | Some (Cocoa_window win) -> float (Mlwin.screen_max_fps win)
+    | _ -> 0. in
+  if hz > 0. then begin
+    s.driver.rate_limited <- hz > 120.;
+    Frame.set_refresh_hz s.driver.sched (Float.min 120. hz)
+  end
 
 let update_display_link d =
   Option.iter (fun metal ->
     let hz = max 1 (int_of_float (Float.round (Frame.refresh_hz d.sched))) in
     d.display_link <-
       try Lui_metal.set_frame_rate metal hz; true
-      with Failure _ -> false) d.metal
+      with Failure _ -> false) d.metal;
+  if not !headless then
+    log "frame_clock: win=%d target_hz=%.2f display_link=%b"
+      d.idx (Frame.refresh_hz d.sched) d.display_link
 
+(* A move or display event may change both backing scale and refresh. *)
 let refresh_scale (s : surf) =
   (match Sdl.get_window_display_id s.driver.sdl with
    | Ok di when di <> s.Multi.display -> s.Multi.display <- di
    | _ -> ());
   let sched = s.driver.sched in
   let previous = Frame.refresh_hz sched in
-  Frame.set_refresh_hz sched (refresh_hz_of s);
+  update_refresh s;
   if Frame.refresh_hz sched <> previous then update_display_link s.driver;
   let dw, dh = drawable s in
   if Multi.apply_drawable s ~dw ~dh then
@@ -254,6 +297,8 @@ let rec apply_actions (s : surf) acts =
   List.iter
     (function
       | Dispatch ev ->
+        (* A control can update local signals without replacing the root model. *)
+        Frame.request_frame d.sched;
         (try ignore (Lui_app.dispatch_event d.app ev)
          with Invalid_argument msg ->
            warn "dispatch rejected event: %s" msg)
@@ -278,15 +323,8 @@ let rec apply_actions (s : surf) acts =
       | Focus_changed id ->
         ignore
           (if id = 0 then Lui_a11y.clear_focused d.a11y
-           else Lui_a11y.set_focused d.a11y id);
-        (* SDL3 text input belongs to this window, independently of other
-           windows' focused fields. *)
-        if id = 0 then Sdl.start_text_input d.sdl
-        else begin
-          start_ime d.sdl (Assembly.store d.asm) id;
-          set_ime_rect s (d.caret_rect ())
-        end
-      | Ime_rect r -> set_ime_rect s r
+           else Lui_a11y.set_focused d.a11y id)
+      | Ime_rect _ -> update_ime_area s
       | Quit -> quit := true)
     acts
 
@@ -411,76 +449,101 @@ let poll_driver (s : surf) =
        | l -> Some (string_of_int (List.length l)))
   end
 
-(* One frame-callback for one window: flush queued patches, run
-   store-driven effects, poll model-driven side effects, refresh the
-   IME anchor — then the scheduler decides whether the surface
-   presents, waits for its pacing deadline or stays idle. Mutations
-   only mark the frame dirty; nothing draws until [Frame.poll] says
-   [Present]. Returns the scheduler's decision so the loop can sleep
-   until the nearest deadline. *)
+(* Service deadlines on every wake. Stabilize the reactive tree, advance
+   animation and rebuild the scene only on an admitted frame, not on each
+   socket packet / key / display-link request. *)
 let tick ?(live_resize = false) (s : surf) ~t0 =
   let d = s.driver in
   let now_s = surface_time_s s in
   let now_ms = now_s *. 1000. in
-  ignore (Lui_app.tick_clock d.app ~now:now_ms);
-  Lui_host.tick s.host ~now:now_s;
-  ignore (Lui_resource.drain_all ());
+  if Lui_app.tick_clock d.app ~now:now_ms > 0 then Frame.request_frame d.sched;
+  if Lui_resource.drain_all () > 0 then
+    Multi.iter windows (fun w -> Frame.request_frame w.driver.sched);
   (match d.metal, d.presentations with
-   | Some metal, Some meter when not !headless ->
+   | Some metal, Some (display, submissions) when not !headless ->
      let displayed_frames = Lui_metal.presented_frames metal in
-     (match Presentation_meter.sample meter ~now_ms:(t0 *. 1000.) ~displayed_frames with
-      | None -> ()
-      | Some fps ->
-        log "display_stats: time_s=%.6f displayed_frames=%d fps=%.2f"
-          t0 displayed_frames fps;
-        ignore (Lui_app.send d.app
-          (Terminal_app.Badge (Printf.sprintf "%s — %.0f fps"
-            (!(d.renderer_cell)).Lui_host.name fps))))
+     (match Presentation_meter.sample display ~now_ms ~displayed_frames,
+            Presentation_meter.sample submissions ~now_ms ~displayed_frames:d.frame with
+      | Some fps, Some submitted ->
+        (* A paravirtual Metal device can present visibly but never supply a
+           positive drawable presentedTime. Do not pass submissions off as
+           scanout, or turn absence of feedback into a fictitious 0 fps. *)
+        let frames, rate = if displayed_frames = 0 then "unavailable", "unavailable"
+          else string_of_int displayed_frames, Printf.sprintf "%.2f" fps in
+        log "display_stats: time_s=%.6f displayed_frames=%s fps=%s submitted_frames=%d submitted_fps=%.2f"
+          now_s frames rate d.frame submitted
+      | _ -> ())
    | _ -> ());
-  profile_layout_ms := 0.;
-  profile_encode_ms := 0.;
-  profile_present_ms := 0.;
-  let allocation_before = if frame_stats then
-    Some (Gc.allocated_bytes (), (Gc.quick_stat ()).minor_collections) else None in
   let store = Lui_host.store s.host in
   Ui.tick_scrollbars s.ui ~now_ms;
-  ignore (Lui_app.flush d.app);
-  apply_actions s (Ui.store_changed s.ui store);
   if not !headless then
     apply_actions s (Ui.tick_toasts s.ui store
-      ~pointer_in_window:(Sdl.has_mouse_focus d.sdl) ~now_ms:(perf_s () *. 1000.));
-  (* Effects can dispatch back into the app — flush once more so the
-     patches they produced land in this same frame instead of waiting
-     for the next wake-up. *)
-  ignore (Lui_app.flush d.app);
-  poll_driver s;
+      ~pointer_in_window:(Sdl.has_mouse_focus d.sdl) ~now_ms);
   poll_drop s;
-  ignore (Lui_app.flush d.app);
-  (* Report the caret once per frame: while a composition is open
-     the state machine emits Ime_rect on movement so the candidate
-     window tracks the caret; idle, the rect is only remembered. *)
-  if Ui.focused s.Multi.ui <> 0 then
-    apply_actions s (Multi.dispatch s (Input.Caret (d.caret_rect ())));
   (* Headless proves the loop: force a repaint every iteration so
      the frame counter and checksum actually run. *)
-  if !headless || Ui.want_frame s.ui s.host then
+  let m = Lui_app.model d.app in
+  let moving = Terminal_app.animating m and ui_dirty = Ui.want_frame s.ui s.host in
+  if moving && d.spring_time = None then d.spring_time <- Some now_s;
+  if !headless || d.content_dirty || moving || ui_dirty || m != d.published_model then
     Frame.request_frame d.sched;
+  let slot_ms = perf_s () *. 1000. in
+  let shown = Frame.visibility d.sched = Frame.Shown in
+  let period = 1000. /. Frame.refresh_hz d.sched in
+  let swap_paced = d.vsync && not d.rate_limited in
   let decision =
-    let now_ms = perf_s () *. 1000. in
-    if !headless || live_resize then Frame.Present
+    if !headless then Frame.Present
     else match d.metal with
-      | Some metal when d.display_link && Frame.visibility d.sched = Frame.Shown ->
-        Frame.poll_display_link d.sched ~now_ms
-          ~ready:(fun () -> Lui_metal.request_frame_tick metal)
-      | _ -> Frame.poll d.sched ~now_ms ~vsync:d.vsync
+      | _ when live_resize -> Frame.Present
+      | Some metal when d.display_link && shown ->
+        (match Frame.poll_display_link d.sched ~now_ms:slot_ms
+                 ~ready:(fun () -> Lui_metal.request_frame_tick metal) with
+         | Frame.Wait_ms ms -> Frame.Wait_ms (Float.min ms period)
+         | decision -> decision)
+      | _ -> Frame.poll d.sched ~now_ms:slot_ms ~vsync:(shown && swap_paced)
   in
+  let decision = match decision, d.metal with
+    | Frame.Present, Some metal when not (Lui_metal.ready metal) ->
+      (* A missed slot is backpressure, not a completed frame. Keep it dirty
+         and rearm only after consuming this slot, never queue a second scene. *)
+      Frame.request_frame d.sched;
+      if d.display_link && shown then ignore (Lui_metal.request_frame_tick metal);
+      Frame.Wait_ms period
+    | _ -> decision in
   (match decision with
    | Frame.Present ->
+     let frame_s = surface_time_s s in
+     profile_layout_ms := 0.;
+     profile_encode_ms := 0.;
+     profile_present_ms := 0.;
+     let allocation_before = if frame_stats then
+       Some (Gc.allocated_bytes (), (Gc.quick_stat ()).minor_collections) else None in
+     Lui_host.tick s.host ~now:frame_s;
+     let changed, collapsed = match d.spring_time with
+       | Some previous when moving ->
+         let dt = if !headless then Lazy.force simulated_dt else Float.max 0. (frame_s -. previous) in
+         Terminal_app.step_animations (Lui_app.model d.app) ~dt
+       | _ -> false, [] in
+     List.iter (fun id -> ignore (Lui_app.send d.app (Terminal_app.Collapse_now id))) collapsed;
+     d.spring_time <- (if Terminal_app.animating (Lui_app.model d.app) then Some frame_s else None);
+     if d.spring_time <> None && d.display_link && shown then
+       Option.iter (fun metal -> ignore (Lui_metal.request_frame_tick metal)) d.metal;
+     (* Many socket packets can arrive between refreshes. Publish their
+        final viewport together with the spring sample, exactly once. *)
+     if changed || d.content_dirty then ignore (Lui_app.send d.app (Terminal_app.Pumped 1));
+     d.content_dirty <- false;
+     ignore (Lui_app.flush d.app);
+     apply_actions s (Ui.store_changed s.ui store);
+     (* Effects may dispatch a second batch. Apply it before painting. *)
+     ignore (Lui_app.flush d.app);
+     d.published_model <- Lui_app.model d.app;
+     poll_driver s;
      (* Assembly.repaint repaints and refreshes the hit-test mirror *)
      (* populate's anchor-drift corrections surface as VisibleRange
         dispatches — apply them like any other Ui action *)
      let repaint_start = perf_s () in
-     apply_actions s (snd (Assembly.repaint s.driver.asm));
+     let _, after_paint = Assembly.repaint s.driver.asm in
+     update_ime_area s;
      let model = Lui_app.model d.app in
      Option.iter (fun pid ->
        Terminal_app.activate model;
@@ -517,7 +580,18 @@ let tick ?(live_resize = false) (s : surf) ~t0 =
           (after.minor_collections - collections)
           (List.length (Lui_host.scene s.host).Lui_scene.ops)
           !profile_layout_ms !profile_encode_ms !profile_present_ms);
-     Frame.presented d.sched ~now_ms:(perf_s () *. 1000.);
+     (* For timer-paced backends use frame START slots, not paint completion
+        plus a whole new period. Preserve phase across rounded SDL waits. *)
+     let slot = match d.fallback_slot_ms with
+       | Some prev when shown && not (d.display_link || swap_paced || live_resize)
+                        && slot_ms >= prev +. period && slot_ms -. prev <= period +. 1. ->
+         prev +. period
+       | _ -> slot_ms in
+     d.fallback_slot_ms <- (if shown then Some slot else None);
+     Frame.presented d.sched ~now_ms:slot;
+     (* These dispatches can dirty local signals without replacing the model.
+        Apply them after acknowledging this frame, not before clearing dirty. *)
+     apply_actions s after_paint;
      if d.frame mod 60 = 0 then begin
        stats_report d.stats (!(d.renderer_cell)).Lui_host.name
      end
@@ -584,6 +658,7 @@ let rec demote (s : surf) reason =
   warn "win=%d: renderer %s lost (%s); stepping down the ladder" d.idx
     dead reason;
   d.renderer_cell := noop_renderer;
+  d.vsync <- false;
   (match !(d.gctx_cell) with
    | Some c ->
      Sdl.gl_delete_context c;
@@ -598,12 +673,14 @@ let rec demote (s : surf) reason =
   if dead <> "noop" then begin
     Lui_blit.Popups.clear d.popups;
     Lui_host.invalidate_paint s.host;
+    clear_preedit s;
     Sdl.destroy_window d.sdl;
     d.sdl <-
       sdl_ok
         (Sdl.create_window "lui_window" ~w:!cfg.width ~h:!cfg.height
            (flags_for next_gl));
-    ignore (Multi.rekey windows s.Multi.id (Sdl.get_window_id d.sdl))
+    ignore (Multi.rekey windows s.Multi.id (Sdl.get_window_id d.sdl));
+    update_ime_area ~force:true s
   end;
   if next_gl then
     match Sdl.gl_create_context d.sdl with
@@ -613,6 +690,7 @@ let rec demote (s : surf) reason =
       | Ok gl ->
         d.gctx_cell := Some c;
         d.gl_live_cell := true;
+        d.vsync <- Result.is_ok (Sdl.gl_set_swap_interval 1);
         d.renderer_cell := gl_renderer gl;
         log "win=%d: renderer lui_gl (recovered)" d.idx
       | Error msg ->
@@ -699,20 +777,20 @@ let open_window ~title ~idx (model : Terminal_app.model) =
     match metal with
     | Some m ->
       log "renderer: lui_metal";
-      (* Window frames encode directly into a drawable on the renderer's
-         queue. This synchronous driver waits at presentation; hosts
-         handling input independently use present_async. *)
+      (* Acquiring the drawable and waiting for the GPU must not serialize
+         the next input pump or the next display-link request. [tick] checks
+         readiness before allowing another scene onto the serial queue. *)
       ( { Lui_host.name = "lui_metal";
           render =
             (fun s ->
                if not frame_stats then begin
                  Lui_metal.render m s;
-                 Lui_metal.present m
+                 Lui_metal.present_async m
                end else begin
                  let start = perf_s () in
                  Lui_metal.render m s;
                  let present_start = perf_s () in
-                 Lui_metal.present m;
+                 Lui_metal.present_async m;
                  profile_encode_ms := !profile_encode_ms +. (present_start -. start) *. 1000.;
                  profile_present_ms := !profile_present_ms +. (perf_s () -. present_start) *. 1000.
                end;
@@ -788,6 +866,7 @@ let open_window ~title ~idx (model : Terminal_app.model) =
             caret_ops = Lui_window_text.caret_ops text_engine }
       ~renderer:renderer_live ~width:dw ~height:dh ()
   in
+  Lui_window_text.seed_window_atlases (Lui_host.scene (Assembly.host asm));
   host_cell := Some (Assembly.host asm);
   let host = Assembly.host asm
   and ui = Assembly.ui asm
@@ -800,39 +879,33 @@ let open_window ~title ~idx (model : Terminal_app.model) =
   let app = Terminal_app.create backend model in
   ignore (Lui_app.start app);
   ignore (Lui_app.flush app);
-  (* Terminal input: text input is active from the start — the shell
-     consumes typed text directly, there is no field focus lifecycle. *)
-  (try Sdl.start_text_input !win with _ -> ());
   (* Priming paint: syncs the flex engine and renders once so the
      hit-test mirror and scroll caps see real rects. *)
   ignore (Assembly.repaint asm);
   (* The a11y forest mirrors the store: synced after every repaint,
      focused along with the Ui focus, dumped on request and at quit. *)
   let a11y = Lui_a11y.of_store ~hidden:(Lui_host.fit_child_hidden host) store in
-  (* Caret rect of the focused field, device px — the candidate-window
-     anchor while composing. *)
-  let caret_rect () = Assembly.caret_rect asm in
   (* Hand focus to the first autofocus field — primary window only,
      secondary windows start unfocused. *)
   if idx = 0 then
     (match Assembly.first_autofocus asm with
-     | Some id ->
-       Ui.set_focused ui store id;
-       start_ime !win store id
+     | Some id -> Ui.set_focused ui store id
      | None -> ());
   let id = Sdl.get_window_id !win in
   let d =
-    { sdl = !win; gctx_cell; gl_live_cell; vsync; blit_cell; metal;
+    { sdl = !win; gctx_cell; gl_live_cell; vsync; rate_limited = false; blit_cell; metal;
       display_link = false;
       popups = Lui_blit.Popups.create ();
       renderer_cell; app; a11y; drop_seen = 0; suppress_text = false;
       reqs_seen = Hashtbl.create 8; checksum = Checksum.create ();
       frame = 0;
       stats = { frames = 0; acc_ms = 0.; min_ms = 1e9; max_ms = 0. };
-      presentations = Option.map (fun m -> Presentation_meter.create
-        ~now_ms:(perf_s () *. 1000.)
-        ~displayed_frames:(Lui_metal.presented_frames m)) metal;
-      idx; sched = Frame.create (); asm; caret_rect }
+      presentations = Option.map (fun m ->
+        let meter = Presentation_meter.create ~now_ms:(perf_s () *. 1000.) in
+        meter ~displayed_frames:(Lui_metal.presented_frames m), meter ~displayed_frames:0) metal;
+      published_model = Lui_app.model app;
+      content_dirty = false; spring_time = None; fallback_slot_ms = None;
+      idx; sched = Frame.create (); asm; ime_area = None; ime_cancelled_through = -1L }
   in
   if not !headless then
     Lui_host.set_popup_presenter host (Some
@@ -849,21 +922,15 @@ let open_window ~title ~idx (model : Terminal_app.model) =
   in
   Multi.register windows s;
   surf_cell := Some s;
-  if Ui.focused ui <> 0 then set_ime_rect s (caret_rect ());
+  update_ime_area ~force:true s;
   (match Sdl.get_window_display_id !win with
    | Ok di -> s.Multi.display <- di
    | Error _ -> ());
-  Frame.set_refresh_hz d.sched (refresh_hz_of s);
+  update_refresh s;
   update_display_link d;
   log "lui_window[%d]: %dx%d drawable (scale %.2f), renderer=%s%s"
     idx dw dh scale (!(renderer_cell)).Lui_host.name
     (if !headless then " [headless]" else "");
-  (* The renderer badge: static here, updated with fps once a second
-     in the loop. *)
-  if not !headless then
-    ignore
-      (Lui_app.send app
-         (Terminal_app.Badge (!(renderer_cell)).Lui_host.name));
   s
 
 let show_models ?focus models =
@@ -932,14 +999,20 @@ let handle_window_event e =
        Terminal_app.layout_dirty := true;
        ignore (Lui_app.send s.driver.app Terminal_app.Tick);
        apply_actions s (Multi.dispatch s (Input.Resize (w, h)))
-     | Pixel_size_changed | Display_scale_changed | Display_changed | Moved -> refresh_scale s
+     | Pixel_size_changed | Display_scale_changed | Display_changed | Moved ->
+       refresh_scale s;
+       if (Lui_app.model s.driver.app).preedit <> None then update_ime_area ~force:true s
      | Close_requested -> if not !quit then request_close id
      | Hidden -> Frame.set_visibility s.driver.sched Frame.Hidden
      | Minimized -> Frame.set_visibility s.driver.sched Frame.Minimized
      | Shown | Restored -> Frame.set_visibility s.driver.sched Frame.Shown
      | Exposed -> Frame.request_frame s.driver.sched
-     | Focus_gained -> Multi.set_focused windows id; Terminal_app.layout_dirty := true
+     | Focus_gained ->
+       Multi.set_focused windows id; Terminal_app.layout_dirty := true;
+       update_ime_area ~force:true s
      | Focus_lost ->
+       (* SDL tears down the old Cocoa field editor on native focus loss. *)
+       clear_preedit s;
        Terminal_app.cancel_drag ();
        if Multi.focused windows = id then Multi.clear_focus windows
      | Other_window _ -> ())
@@ -958,7 +1031,8 @@ let key_name : Input.key -> string = function
        | 87 -> "+" | 98 -> "0"
        | _ -> "")
 
-let handle_input (s : surf) input =
+let handle_input ?(timestamp_ns=Int64.max_int) (s : surf) input =
+  check_preedit_owner s;
   Ui.tick_scrollbars s.ui ~now_ms:(surface_time_s s *. 1000.);
   let send a = ignore (Lui_app.send s.driver.app a) in
   let model = Lui_app.model s.driver.app in
@@ -966,7 +1040,7 @@ let handle_input (s : surf) input =
   Terminal_app.use_presented_panels (panel_rect s);
   (* Only one consumer per event: e.g. generic editable-field Cmd-V
      must not paste unbracketed bytes in addition to the terminal paste. *)
-  match input with
+  (match input with
   | (Input.Button_up _ | Button_down _ | Move _ | Wheel_mods _) when model.palette_open ->
     apply_actions s (Multi.dispatch s input)
   | Input.Button_up (x, y, button, mods) ->
@@ -977,7 +1051,18 @@ let handle_input (s : surf) input =
     let mods = terminal_mods (mods_of_keymod (Sdl.get_mod_state ())) in
     List.iter send (Terminal_app.win_mouse_move x y ~mods)
   | Input.Wheel_mods (dx, dy, mods) -> List.iter send (Terminal_app.win_wheel dx dy (terminal_mods mods))
-  | Input.Text_input text -> if not s.driver.suppress_text then send (Terminal_app.Typed text)
+  | (Input.Text_editing _ | Input.Text_input _) when timestamp_ns <= s.driver.ime_cancelled_through -> ()
+  | Input.Text_editing (text, _, _) ->
+    if text <> "" then s.driver.suppress_text <- false;
+    send (Terminal_app.Preedit text)
+  | Input.Text_input text ->
+    if model.preedit <> None then send (Terminal_app.Preedit "");
+    if text <> "" && not s.driver.suppress_text then send (Terminal_app.Typed text)
+  | Input.Key_down _ when model.preedit <> None ->
+    (* Cocoa interprets the key before SDL dispatch. A key still reported
+       while marked (including Return, Escape, Backspace or an arrow) is
+       not also a VT key. Text_input alone commits UTF-8 bytes. *)
+    ()
   | Input.Key_down (_, _, true) when s.driver.suppress_text -> ()
   | Input.Key_down (key, mods, _) ->
     let exited = model.menu = None && model.find = None && not model.palette_open &&
@@ -987,7 +1072,10 @@ let handle_input (s : surf) input =
     if exited then send Terminal_app.Close_pane else
     let name = key_name key in
     if name <> "" then send (Terminal_app.Key (name, terminal_mods mods))
-  | _ -> apply_actions s (Multi.dispatch s input)
+  | _ -> apply_actions s (Multi.dispatch s input));
+  let next = Lui_app.model s.driver.app in
+  if next != model && Terminal_app.text_target next <> Terminal_app.text_target model then
+    update_ime_area s
 
 (* One SDL event, routed: process-global events apply everywhere,
    window-tagged events go to their surface. *)
@@ -1009,7 +1097,7 @@ let handle_sdl_event e =
             !routed)
       | None -> Multi.find_focused windows, e in
     (match target, input_of_event e with
-     | Some s, Some input -> handle_input s input
+     | Some s, Some input -> handle_input ~timestamp_ns:(Sdl.Event.value e).timestamp_ns s input
      | _ -> ())
 
 (* Geometry diagnostics and synthetic inputs exercise the same router as SDL.
@@ -1019,6 +1107,8 @@ let script_input (s : surf) action =
   Terminal_app.activate m;
   let send a = ignore (Lui_app.send s.driver.app a) in
   let input = handle_input s in
+  let text_event kind =
+    handle_sdl_event Sdl.Event.(of_event (make ~window_id:s.Multi.id ~timestamp_ns:(Sdl.get_ticks_ns ()) kind)) in
   let mods = Input.mods_none in
   match String.split_on_char ':' action with
   | ["wait"] -> if !headless then Unix.sleepf 0.05
@@ -1026,6 +1116,12 @@ let script_input (s : surf) action =
     Option.iter (fun n -> if n >= 0 && n <= 3600 then
       headless_elapsed := !headless_elapsed +. float n) (int_of_string_opt seconds)
   | ["closewindow"] -> request_close s.Multi.id
+  | ["ime-area"] ->
+    let module R = Sdl3.T.Rect in
+    let r = R.create () in
+    let cursor = sdl_ok (Sdl3.Sdl.get_text_input_area s.driver.sdl (Some r)) in
+    log "ime-area %d %d %d %d cursor=%d active=%b" (R.get r R.x) (R.get r R.y)
+      (R.get r R.w) (R.get r R.h) cursor (Sdl.is_text_input_active s.driver.sdl)
   | ["restore"] ->
     let t = Terminal_app.active_tab m in
     Option.iter (fun (p : Terminal_app.floating) -> send (Terminal_app.Restore_pane p.pane))
@@ -1072,12 +1168,15 @@ let script_input (s : surf) action =
       else if c = '0' then 39 else 4 + Char.code c - Char.code 'a' in
     input (Input.Key_down (Input.key_of_sdl_scancode sc, {mods with meta = true}, false))
   | ["enter"] -> input (Input.Key_down (Return, mods, false))
+  | ["backspace"] -> input (Input.Key_down (Backspace, mods, false))
+  | ["left"] -> input (Input.Key_down (Arrow_left, mods, false))
   | ["cmd-alt-enter"] -> input (Input.Key_down (Return, {mods with meta=true; alt=true}, false))
   | ["cmd-alt-m"] -> input (Input.Key_down (Input.key_of_sdl_scancode 16, {mods with meta=true; alt=true}, false))
   | ["shift-enter"] -> input (Input.Key_down (Return, {mods with shift=true}, false))
   | ["escape"] -> input (Input.Key_down (Escape, mods, false))
   | ["rename"] -> send Terminal_app.Rename_tab
-  | "type" :: text -> input (Input.Text_input (String.concat ":" text))
+  | "editing" :: text -> text_event (Text_editing (String.concat ":" text, 0, 0))
+  | "type" :: text -> text_event (Text_input (String.concat ":" text))
   | ["wheel"; dy] -> input (Input.Wheel_mods (0., float_of_string dy, mods))
   | [kind; xs; ys] ->
     (match float_of_string_opt xs, float_of_string_opt ys with
@@ -1267,28 +1366,23 @@ let () =
     (* Terminal pump: drain the shell's output into the ghostty model,
        then nudge the app so reactive rows re-render. *)
     service_session_requests ();
-    let ms = models () in
-    let focused = Option.map (fun (s:surf) -> Lui_app.model s.driver.app)
-      (if !headless then Multi.find_focused windows else Multi.find windows (Multi.focused windows)) in
-    let now = if !headless then !headless_elapsed +. float !iter_no /. 60. else t0 in
-    let pumped = Terminal_app.pump_global ~now ~models:ms ~focused
-      ?frame_dt:(if !headless then Some (1. /. 60.) else None) () in
-    if frame_stats && pumped > 0 then
-      log "pump_stats: time_s=%.6f activity=%d" (perf_s ()) pumped;
-    let pumped =
-      let now = if !headless then float !iter_no /. 60. else t0 in
-      if now -. !last_drag_tick < 0.25 then pumped else begin
-        last_drag_tick := now;
-        if Terminal_app.auto_scroll_tick () then pumped + 1 else pumped
-      end in
-    (match Terminal_app.take_pending_collapse () with
-     | Some pid ->
-       Multi.iter windows (fun s ->
-         ignore (Lui_app.send s.driver.app (Terminal_app.Collapse_now pid)))
-     | None -> ());
-    if pumped > 0 then
-      Multi.iter windows (fun s ->
-        ignore (Lui_app.send s.driver.app (Terminal_app.Pumped pumped)));
+    let focused = if !headless then Multi.find_focused windows
+      else Multi.find windows (Multi.focused windows) in
+    Option.iter (fun (s:surf) -> Terminal_app.activate (Lui_app.model s.driver.app)) focused;
+    let now = if !headless then !headless_elapsed +. float !iter_no *. Lazy.force simulated_dt else t0 in
+    Terminal_app.reap_sessions ();
+    Multi.iter windows (fun s ->
+      let activity = Terminal_app.pump_window ~now
+        ~focused:(Option.exists (fun f -> f == s) focused) (Lui_app.model s.driver.app) in
+      if activity > 0 then begin
+        s.driver.content_dirty <- true;
+        if frame_stats then log "pump_stats: time_s=%.6f activity=%d" (perf_s ()) activity
+      end);
+    if now -. !last_drag_tick >= 0.25 then begin
+      last_drag_tick := now;
+      if Terminal_app.auto_scroll_tick () then
+        Multi.iter windows (fun s -> s.driver.content_dirty <- true)
+    end;
     (* Synthetic drop injection fires once rects exist (iteration 1
        populated them): the pointer is moved onto the well first,
        matching where a real SDL drop would land. Multi-window runs
@@ -1339,12 +1433,21 @@ let () =
                (Input.Key_down (Input.Tab, Input.mods_none, false)))
         | None -> ()
     end;
+    (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
+     if phase <> !blink_phase then begin
+       blink_phase := phase;
+       Terminal_app.blink_on := phase mod 2 = 0;
+       Multi.iter windows (fun s -> s.driver.content_dirty <- true)
+     end);
     (* Wake for input or the next frame or UI timer, not a periodic poll. *)
     let wait_ms = ref Float.infinity in
     Multi.iter windows (fun s ->
         (match tick s ~t0 with
          | Frame.Wait_ms ms -> wait_ms := Float.min !wait_ms ms
-         | Frame.Present when Ui.want_frame s.ui s.host -> wait_ms := 0.
+         | Frame.Present when Frame.dirty s.driver.sched || s.driver.spring_time <> None ||
+                              Lui_app.model s.driver.app != s.driver.published_model ||
+                              Ui.want_frame s.ui s.host ->
+           wait_ms := 0.  (* arm the next display callback immediately *)
          | Frame.Present | Frame.Idle -> ());
         let now_ms = perf_s () *. 1000. in
         wait_ms :=
@@ -1359,20 +1462,12 @@ let () =
     end;
     incr iter_no;
     if !iter_no = 2 && not !headless then Mlwin.unify ();
-    (let phase = int_of_float (Unix.gettimeofday() *. 2.) in
-     if phase <> !blink_phase then begin
-       blink_phase := phase;
-       Terminal_app.blink_on := phase mod 2 = 0;
-       Multi.iter windows (fun s ->
-         ignore (Lui_app.send s.driver.app Terminal_app.Tick))
-     end);
     (* Blink, drag and debug injection have a bounded idle interval. Pane
        traffic wakes the SDL wait independently of this heartbeat. *)
     wait_ms := Float.min !wait_ms 250.;
     (* keep the loop turning while scripted test actions remain *)
     if Array.length script > 0 && (!iter_no - 10) / script_step < Array.length script
     then wait_ms := Float.min !wait_ms 100.;
-    if Terminal_app.any_animating ms then wait_ms := Float.min !wait_ms 16.;
     if not !headless && continue () then begin
       (* Arm *after* the pump and input dispatch. If there are bytes left
          after a fairness budget, or bytes arrived in between, registration

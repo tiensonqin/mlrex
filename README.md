@@ -24,3 +24,6 @@ opam reinstall lui
 dune build src/main.exe
 _build/default/src/main.exe
 ```
+
+To measure the normal one-window GUI separately from its session daemon,
+see [macOS startup memory](docs/startup-memory.md).

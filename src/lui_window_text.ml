@@ -58,10 +58,10 @@ type t = {
      font): text_ops and measure share it, so the shape a node's
      measure produced is the one its paint reuses. *)
   shapes : Lui_text.Cache.t;
-  (* node id -> (store revision, text style): font resolution walks
-     the ancestor chain per call, so memoize it for the revision it
-     was computed at — any prop change bumps the revision. *)
-  styles : (int, int * text_style) Hashtbl.t;
+  (* Only styles from this store revision are usable. Do not retain
+     entries for replaced text nodes (e.g. blinking cursor runs). *)
+  mutable style_revision : int;
+  styles : (int, text_style) Hashtbl.t;
   (* O(1) [List.length scene.glyphs] bookkeeping — see [gcount]. *)
   mutable gcount : int;
   mutable ghead : Lui_scene.glyph list;
@@ -70,7 +70,24 @@ type t = {
 let create ~scene ~scale ~store =
   { scene; scale; store; slots = Hashtbl.create 512;
     shapes = Lui_text.Cache.create 512;
-    styles = Hashtbl.create 64; gcount = 0; ghead = [] }
+    style_revision = -1; styles = Hashtbl.create 64; gcount = 0; ghead = [] }
+
+(* The generic host seeds two 512² atlases. A fresh terminal needs only
+   a prompt and its chrome; the GPU otherwise mirrors 1.25 MiB of mostly
+   untouched pixels. Seed the empty shelves before the first measure/paint.
+   [atlas_put] below already grows them without moving lasting glyphs. *)
+let seed_window_atlases (scene : Lui_scene.t) =
+  let seed (a : Atlas.t) =
+    let side = 128 in
+    if a.w > side && a.h > side && a.version = 0 &&
+       a.shelves = [] && a.transient = [] then begin
+      let pix = Bytes.create (side * side * a.bpp) in
+      a.w <- side; a.h <- side; a.pix <- pix;
+      Atlas.reset a
+    end
+  in
+  seed scene.mask_atlas;
+  seed scene.color_atlas
 
 (* ---- font + text prop plumbing ---- *)
 
@@ -266,11 +283,15 @@ let resolve_style store id =
    revision and re-walks lazily. *)
 let style_of t store id =
   let rev = Lui_store.revision store in
+  if rev <> t.style_revision then begin
+    Hashtbl.clear t.styles;
+    t.style_revision <- rev
+  end;
   match Hashtbl.find_opt t.styles id with
-  | Some (r, s) when r = rev -> s
-  | _ ->
+  | Some s -> s
+  | None ->
     let s = resolve_style store id in
-    Hashtbl.replace t.styles id (rev, s);
+    Hashtbl.add t.styles id s;
     s
 
 (* The layout text_ops, measure and hit-testing share: letter-spacing

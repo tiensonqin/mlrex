@@ -98,8 +98,28 @@ static id get_object(id obj, const char *name) {
   return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(name));
 }
 
+/* SDL3 stores the updated area but does not notify Cocoa when the caret
+   moves without a key event (PTY output, pane motion or a window move). */
+CAMLprim value mlwin_invalidate_ime_coordinates(value cocoa_window) {
+  id responder = get_object((id)Nativeint_val(cocoa_window), "firstResponder");
+  if (responder && class_respondsToSelector(object_getClass(responder), sel_registerName("inputContext"))) {
+    id context = get_object(responder, "inputContext");
+    ((void (*)(id, SEL))objc_msgSend)(context, sel_registerName("invalidateCharacterCoordinates"));
+  }
+  return Val_unit;
+}
+
 static unsigned long get_unsigned(id obj, const char *name) {
   return ((unsigned long (*)(id, SEL))objc_msgSend)(obj, sel_registerName(name));
+}
+
+/* Variable-refresh display modes can omit a fixed refresh rate. Query the
+   actual window's screen (not the application's main or key window). */
+CAMLprim value mlwin_screen_max_fps(value cocoa_window) {
+  id screen = get_object((id)Nativeint_val(cocoa_window), "screen");
+  SEL fps = sel_registerName("maximumFramesPerSecond");
+  if (!screen || !class_respondsToSelector(object_getClass(screen), fps)) return Val_int(0);
+  return Val_long(((long (*)(id, SEL))objc_msgSend)(screen, fps));
 }
 
 static unsigned short single_character(id string) {

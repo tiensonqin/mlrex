@@ -13,9 +13,12 @@ are not performance guarantees or a comparison with Rex.
 | Vim exit after ~2.8 s (5) | 310 / 340 | 34 / 44 | 28 / 36 |
 | Vim exit after ~0.53 s (5) | 324 / 326 | 137 / 143 | 22 / 28 |
 
-The endpoint is the first completed application frame after the last output
-pump for that action, **not physical scanout**. At five samples p95 is the
-maximum. The baseline was built with only the same pump timestamp added.
+These historical measurements end at the first synchronous Metal present
+return after the last output pump, **not physical scanout**. At five samples
+p95 is the maximum. The baseline was built with only the same pump timestamp
+added. The current GUI submits asynchronously: running this script now times
+frame **submission**, so do not directly compare its render endpoint to that
+table. For independent compositor measurements see [frame pacing](frame-pacing.md).
 
 * **Missing socket wake.** A separate detailed baseline trace measured
   0.19 ms median from text dispatch to socket write and 0.08 ms from write

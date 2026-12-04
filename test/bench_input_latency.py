@@ -102,7 +102,7 @@ def bench(home):
             gui.wait()
 
     # On macOS Python monotonic and SDL's performance counter use mach absolute
-    # time. Select the first completed presentation *after the last output
+    # time. Select the first application frame submission *after the last output
     # pump*, not a blink frame or a frame showing only the start of Vim output.
     text = log.read_text()
     assert "renderer: lui_metal" in text
@@ -123,7 +123,7 @@ def bench(home):
             wake[k].append(last - next(echoes))
     for k, label in [("x", "Keystroke echo"), ("a", "Delayed echo"), ("v", "Vim open"),
                      ("q", "Vim exit"), ("Q", "Quick Vim exit")]:
-        report(label + ": key post → present return", latency[k])
+        report(label + ": key post → frame submission", latency[k])
         if k in wake:
             report("  fixture write → GUI pump", wake[k])
 

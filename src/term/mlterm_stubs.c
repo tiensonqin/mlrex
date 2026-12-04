@@ -332,14 +332,16 @@ CAMLprim value mlterm_pwd(value vt) {
    inverse/strikethrough/faint/blink/invisible bits. */
 CAMLprim value mlterm_row(value vt, value vy) {
   CAMLparam2(vt, vy);
-  CAMLlocal5(arr, cell, txt, vfg, vbg);
+  CAMLlocal4(arr, cell, txt, blank);
   mlterm *t = Mlterm_val(vt);
   int y = Int_val(vy);
   uint16_t cols = 0;
   ghostty_terminal_get(t->h, DATA_COLS, (uintptr_t)&cols);
   if (cols == 0) cols = 80;
 
-  /* first pass: count cells present */
+  /* The common blank is immutable on the OCaml side. Share one record
+     within this row rather than allocate a string + record per column. */
+  blank = Val_unit;
   arr = caml_alloc_tuple(cols);
   int count = 0;
   for (int x = 0; x < cols; x++) {
@@ -403,6 +405,13 @@ CAMLprim value mlterm_row(value vt, value vy) {
     if (st.bg.tag == 1) bgv = st.bg.value[0];
     else if (st.bg.tag == 2) bgv = (st.bg.value[0] << 16) | (st.bg.value[1] << 8) | st.bg.value[2];
 
+    bool plain_space = wide == 0 && st.fg.tag == 0 && st.bg.tag == 0 &&
+                       attrs == 0 && ulen == 1 && utf8[0] == ' ';
+    if (plain_space && blank != Val_unit) {
+      Store_field(arr, count, blank);
+      count++;
+      continue;
+    }
     txt = caml_copy_string(utf8);
     cell = caml_alloc_tuple(7);
     Field(cell, 0) = txt;
@@ -412,6 +421,7 @@ CAMLprim value mlterm_row(value vt, value vy) {
     Field(cell, 4) = Val_int(st.bg.tag);
     Field(cell, 5) = Val_int(bgv);
     Field(cell, 6) = Val_int(attrs);
+    if (plain_space) blank = cell;
     Store_field(arr, count, cell);
     count++;
   }

@@ -4,8 +4,8 @@
    Architecture: pane runtime state (terminal model, server subscription) is
    effectful and lives in a global registry keyed by pane id — the Elm
    model holds only pure structure (tabs, split tree, focus). The window
-   driver pumps every pane once per frame via [pump_global] and forwards
-   keyboard input as actions; output arrives through [Pumped]. *)
+   driver drains each window's pane sockets on wake and forwards keyboard
+   input as actions. [Pumped] publishes accumulated output on a frame. *)
 
 open Lui_elements
 
@@ -253,6 +253,8 @@ type find = { owner : int; handle : search_handle; query : string; select_all : 
               mutable snapshot_key : (int * int) option;
               mutable index : int; mutable count : int; mutable ranges : int array }
 
+type text_target = [ `Pane of int | `Find of int | `Palette of bool * int | `None ]
+
 type model = {
   tabs : tab list;
   dimensions : (int * int) ref;
@@ -265,6 +267,7 @@ type model = {
   palette_query : string;
   palette_rename : bool;
   menu : context option;
+  preedit : (text_target * string) option;   (* transient; never part of a session *)
   (* driver-compat surface *)
   req_notify : int;
   req_clipboard : int;
@@ -278,6 +281,7 @@ type mods = { ctrl : bool; shift : bool; meta : bool; alt : bool }
 type action =
   | Pumped of int
   | Typed of string
+  | Preedit of string
   | Copy | Paste | Select_all | Rename_tab
   | Context of context option
   | Choose of action
@@ -366,7 +370,7 @@ let model_of_tabs tabs active =
     find = None; palette_open = false;
     palette_query = "";
     palette_rename = false;
-    menu = None;
+    menu = None; preedit = None;
     req_notify = 0; req_clipboard = 0; req_a11y = 0;
     items = []; badge = "" }
 
@@ -598,6 +602,16 @@ let remove_leaf target node =
 let active_pane_rt m =
   let t = active_tab m in
   Hashtbl.find_opt registry t.focus
+
+(* Keyboard focus in this app is a pane or a custom prompt, not generally a
+   focused Lui text-field. Pane IDs are process-unique, including across tabs. *)
+let text_target m : text_target =
+  let pane = (active_tab m).focus in
+  if m.menu <> None then `None
+  else if m.palette_open then `Palette (m.palette_rename, (active_tab m).tab_id)
+  else if m.find <> None then `Find pane
+  else if Option.exists (fun rt -> rt.alive) (Hashtbl.find_opt registry pane) then `Pane pane
+  else `None
 
 let edit_find m f query =
   if query = f.query && not f.select_all then m else begin
@@ -963,6 +977,18 @@ let rec update_inner model action =
      | Some _ -> m)
   | Key ("escape", _) when model.menu <> None -> update_inner model (Context None)
   | (Key _ | Typed _) when model.menu <> None -> model
+  | Preedit text ->
+    let target = text_target model in
+    let preedit = if text = "" || target = `None then None else Some (target, text) in
+    if preedit = model.preedit then model else begin
+      (* Like typing, starting composition makes the live cursor visible.
+         This does not write, echo, or otherwise edit the terminal grid. *)
+      (match model.preedit, preedit with
+       | None, Some (`Pane _, _) ->
+         Option.iter (fun rt -> Mlterm.scroll_bottom rt.term) (active_pane_rt model)
+       | _ -> ());
+      {model with preedit}
+    end
   | Find_open when Option.is_some model.find ->
     {model with find=Option.map (fun f -> {f with select_all=true}) model.find; version=model.version+1}
   | Find_open ->
@@ -1329,6 +1355,32 @@ let cell_column advance x =
   else if x >= float (cell_boundary advance (guess + 1)) then guess + 1
   else guess
 
+let viewport_cursor rt =
+  let col, row = Mlterm.cursor rt.term in
+  let total, top, visible = Mlterm.scrollbar rt.term in
+  col, row + total - visible - top, top
+
+(* [lookup] returns the painted node in window points, including header,
+   card padding, split/floating placement and the tab strip. Use the same
+   rounded column boundaries as row_view, not the integer PTY cell width. *)
+let ime_area m ~lookup =
+  match text_target m with
+  | `Pane pane ->
+    (match active_pane_rt m, lookup (Printf.sprintf "pane-%d-grid" pane) with
+     | Some rt, Some (x,y,w,h) when rt.alive && w > 0 && h > 0 ->
+       let cw,ch,_ = metrics_for_font rt.pane_font_size in
+       let col,row,_ = viewport_cursor rt in
+       let left = min (w-1) (max 0 (cell_boundary cw col)) in
+       (* A scrolled-away cursor anchors to the nearest edge until the
+          first edit returns the terminal to its live screen. *)
+       let top = min (max 0 (h-ch)) (max 0 (row*ch)) in
+       Some (x+left, y+top, max 1 (min w (cell_boundary cw (col+1)) - left), min h ch)
+     | _ -> None)
+  | `Find _ | `Palette _ as target ->
+    let name = match target with `Find _ -> "find-input" | _ -> "palette-prompt" in
+    Option.map (fun (x,y,_,h) -> x,y,1,max 1 h) (lookup name)
+  | `None -> None
+
 (* divider hit lanes, recorded during layout for window-level dragging:
    lui's nested hit dispatch is unreliable under fully-tiled rows, so all
    mouse routing happens at the window level *)
@@ -1439,54 +1491,56 @@ let sync_sizes () =
 
 (* ---------- per-frame pump ---------- *)
 
-let pending_collapse = Queue.create ()
-let take_pending_collapse () = Queue.take_opt pending_collapse
-
-let any_animating models =
-  List.exists (fun m ->
-    List.exists (fun (t : tab) ->
+let animating m =
+  List.exists (fun (t : tab) ->
       let rec go = function
         | Empty | Leaf _ -> false
         | Split (_, anim, a, b) ->
           anim.cur <> anim.target || anim.vel <> 0.0 || go a || go b
       in
-      go t.root) m.tabs) models
+      go t.root) m.tabs
 
 (* critically-damped-ish spring: response ~0.28s, damping 0.8 — the
    mlrex motion signature. Stepped at the frame rate the driver already
    runs at. *)
-let spring_tick dt anim =
+let spring_tick dt anim collapse =
   if anim.cur <> anim.target || anim.vel <> 0.0 then begin
-    let stiffness = 180.0 and damping = 22.0 in
-    let accel = stiffness *. (anim.target -. anim.cur) -. damping *. anim.vel in
-    anim.vel <- anim.vel +. accel *. dt;
-    anim.cur <- anim.cur +. anim.vel *. dt;
+    (* Exact damped oscillator for k=180, c=22, unit mass. No Euler
+       instability after a stall and the trajectory is independent of Hz. *)
+    let decay = 11. and omega = sqrt 59. in
+    let x = anim.cur -. anim.target and v = anim.vel in
+    let envelope = exp (-.decay *. dt)
+    and c = cos (omega *. dt) and s = sin (omega *. dt) /. omega in
+    anim.cur <- anim.target +. envelope *. (x *. c +. (v +. decay *. x) *. s);
+    anim.vel <- envelope *. (v *. c -. (decay *. v +. 180. *. x) *. s);
     if Float.abs (anim.target -. anim.cur) < 0.004 && Float.abs anim.vel < 0.05 then begin
       anim.cur <- anim.target;
       anim.vel <- 0.0;
       if anim.closing_pane <> 0 then begin
         if anim_debug then Printf.eprintf "settle: collapse pane %d\n%!" anim.closing_pane;
-        Queue.add anim.closing_pane pending_collapse;
+        collapse anim.closing_pane;
         anim.closing_pane <- 0
       end
     end;
     true   (* still or was animating: caller must redraw *)
   end else false
 
-let tick_node_animations dt node =
+let step_animations m ~dt =
+  let slowmo = match Option.bind (Sys.getenv_opt "MLREX_SLOWMO") float_of_string_opt with
+    | Some n when Float.is_finite n && n > 0. -> n | _ -> 1. in
+  let dt = dt /. slowmo in
   let dirty = ref false in
+  let collapsed = ref [] in
   let rec go = function
     | Empty | Leaf _ -> ()
     | Split (_, anim, a, b) ->
       if anim_debug && (anim.cur <> anim.target || anim.vel <> 0.0) then
         Printf.eprintf "anim cur=%.4f target=%.2f vel=%.4f dt=%.4f closing=%d\n%!" anim.cur anim.target anim.vel dt anim.closing_pane;
-      if spring_tick dt anim then dirty := true;
+      if spring_tick dt anim (fun pane -> collapsed := pane :: !collapsed) then dirty := true;
       go a; go b
   in
-  go node;
-  !dirty
-
-let last_frame_time = ref 0.0
+  List.iter (fun (t : tab) -> go t.root) m.tabs;
+  !dirty, !collapsed
 
 let rec pane_exists id = function
   | Empty -> false
@@ -1540,20 +1594,11 @@ let on_output ~now ~background rt tab =
       rt.running <- false; rt.quiet_command <- false
     | _ -> ()) events
 
-let pump_global ?frame_dt ~now ~models ~focused () =
+let reap_sessions () =
   reap_children ();
-  Session_client.reap ();
-  let slowmo = match Sys.getenv_opt "MLREX_SLOWMO" with
-    | Some v -> (try Float.of_string v with _ -> 1.0)
-    | None -> 1.0 in
-  let dt = Option.value frame_dt ~default:(if !last_frame_time = 0.0 then 0.016
-    else Float.min 0.05 (now -. !last_frame_time)) /. slowmo in
-  last_frame_time := now;
-  let animating =
-    List.fold_left (fun acc m ->
-      List.fold_left (fun acc (t : tab) -> tick_node_animations dt t.root || acc) acc m.tabs) false models
-  in
-  Option.iter activate focused;
+  Session_client.reap ()
+
+let pump_window ~now ~focused m =
   let total = ref 0 in
   let pump m current ti tb id =
     let rt = Hashtbl.find registry id in
@@ -1575,10 +1620,8 @@ let pump_global ?frame_dt ~now ~models ~focused () =
         incr total
       end
     end in
-  List.iter (fun m ->
-    let current = Option.exists (fun fm -> fm.dimensions == m.dimensions) focused in
-    List.iteri (fun i tb -> iter_tab (pump m current i tb) tb) m.tabs) models;
-  if animating && !total = 0 then 1 else !total
+  List.iteri (fun i tb -> iter_tab (pump m focused i tb) tb) m.tabs;
+  !total
 
 let arm_session_wakes arm =
   Hashtbl.iter (fun _ rt ->
@@ -1628,6 +1671,16 @@ let runs_of_row ?highlights ?(cursor_x = -1) ?(sel = None) cells =
   let runs = ref [] in
   let cur_text = Buffer.create 64 in
   let cur_key = ref ("", "", 0) and start = ref 0 and stop = ref 0 in
+  (* Keep a cursor in plain trailing padding as one cell in both phases.
+     A blink then changes its two colors, not the row's text node topology.
+     Do not split shaped text, selected cells, or highlighted runs. *)
+  let trailing_cursor =
+    let rec padding i =
+      i >= Array.length cells ||
+      (let c : Mlterm.cell = cells.(i) in
+       c.text = " " && c.wide = 0 && c.attrs = 0 &&
+       c.fg_tag = 0 && c.bg_tag = 0 && padding (i + 1)) in
+    cursor_x >= 0 && Option.is_none sel && Option.is_none highlights && padding cursor_x in
   let flush () =
     if Buffer.length cur_text > 0 then begin
       runs := (!start, !stop, !cur_key, Buffer.contents cur_text) :: !runs;
@@ -1653,12 +1706,13 @@ let runs_of_row ?highlights ?(cursor_x = -1) ?(sel = None) cells =
         (* Do not invert or dim the find highlight a second time. *)
         "#211c12", (if marks.(x) = 2 then "#ffb35c" else "#edda88"), c.attrs land (lnot (8 lor 32))
       | _ -> fg, bg, c.attrs in
-    if key <> !cur_key || span = 2 then flush ();
+    let isolated = span = 2 || (trailing_cursor && x = cursor_x) in
+    if key <> !cur_key || isolated then flush ();
     if Buffer.length cur_text = 0 then start := x;
     cur_key := key;
     stop := x + span;
     Buffer.add_string cur_text (if c.wide = 3 then " " else c.text);
-    if span = 2 then flush ()
+    if isolated then flush ()
     end
   ) cells;
   flush ();
@@ -2245,14 +2299,13 @@ let chrome_control ~width ~hover icon =
       ?background:(if hover then Some (control_hover_bg ()) else None)
       [chrome_icon ~width (if hover then chrome_fg () else muted ()) icon]]
 
-let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id focused =
+let pane_view _send ~font_size ~find ~marked ?(zoomed = false) ?(floating=false) pane_id focused =
   match Hashtbl.find_opt registry pane_id with
   | None -> column ~grow:1. []
   | Some rt ->
-    let cx, cy = Mlterm.cursor rt.term in
+    let cx, cursor_row, top = viewport_cursor rt in
     let cols_n, nrows = Mlterm.size rt.term in
-    let _cell_w, cell_h_px, _cell_w_px = metrics_for_font font_size in
-    let total, top, len = Mlterm.scrollbar rt.term in
+    let cell_w, cell_h_px, _cell_w_px = metrics_for_font font_size in
     let marks = match find with
       | Some f when f.owner = pane_id && Array.length f.ranges > 0 ->
         let marks = Array.make_matrix nrows cols_n 0 in
@@ -2268,7 +2321,6 @@ let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id
           done
         done; Some marks
       | _ -> None in
-    let cursor_row = cy + total - len - top in
     let rows = List.init nrows (fun y ->
       let cells = Mlterm.row rt.term y in
       let screen_y = y + top in
@@ -2299,6 +2351,16 @@ let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id
           ~font_size:"11" ~foreground:(muted ()) ~truncate:true ~white_space:`nowrap []] @ controls)
     in
     let body = column ~accessibility_identifier:(id "grid") ~grow:1. rows in
+    let body = if marked = "" || not focused || not rt.alive ||
+                  cursor_row < 0 || cursor_row >= nrows then body else
+      let x = cell_boundary cell_w cx in
+      overlay ~grow:1. [body;
+        overlay_child ~x:(float x) ~y:(float (cursor_row * cell_h_px))
+          (text ~value:marked ~accessibility_identifier:"ime-preedit"
+             ~height:cell_h_px ~max_width:(max 1 (cell_boundary cell_w cols_n - x))
+             ~font_size:(string_of_int font_size) ~font_family:font_families
+             ~background:(default_bg ()) ~foreground:(default_fg ())
+             ~text_decoration:"underline" ~white_space:`nowrap ~truncate:true [])] in
     let body = if rt.alive then body else
       overlay ~grow:1. [body; column ~grow:1. ~main:`center ~cross:`center
         [text ~accessibility_identifier:(id "exited") ~value:"[process exited — press any key to close]" ~font_size:"12"
@@ -2313,13 +2375,13 @@ let pane_view _send ~font_size ~find ?(zoomed = false) ?(floating=false) pane_id
 
 (* The split tree lays out recursively using the same divider and ratio
    rounding as the hit-test/PTY rectangles. *)
-let rec node_view send ~font_size ~find ~landing ~w ~h focus_id = function
+let rec node_view send ~font_size ~find ~marked ~landing ~w ~h focus_id = function
   | Empty -> column ~grow:1. []
   | Leaf id when landing=Some id -> column ~grow:1. []
-  | Leaf id -> pane_view send ~font_size ~find id (id = focus_id)
+  | Leaf id -> pane_view send ~font_size ~find ~marked id (id = focus_id)
   | Split (horizontal, anim, a, b) ->
     let first, second = split_sizes (if horizontal then w else h) anim.cur in
-    let child extent = node_view send ~font_size ~find ~landing ~w:(if horizontal then extent else w)
+    let child extent = node_view send ~font_size ~find ~marked ~landing ~w:(if horizontal then extent else w)
       ~h:(if horizontal then h else extent) focus_id in
     let va = child first a and vb = child second b in
     let active = match !hover_lane with Some a -> a == anim | None -> false in
@@ -2394,7 +2456,7 @@ let palette_view m send : t list =
             ~background:(panel ()) ~corner_radius:10 ~border_width:1 ~border_color:(focus_border ())
             ~padding:6
             [ row ~height:32 ~shrink:0. ~cross:`center ~padding_horizontal:10
-                 [ text ~value:(if m.palette_query <> "" then m.palette_query
+                 [ text ~accessibility_identifier:"palette-prompt" ~value:(if m.palette_query <> "" then m.palette_query
                                  else if m.palette_rename then "New tab title…" else "Type a command…")
                      ~foreground:(if m.palette_query = "" then subtle () else chrome_fg ())
                      ~font_size:"13" ~min_width:0 ~truncate:true ~white_space:`nowrap [] ];
@@ -2437,7 +2499,7 @@ let find_view send f b =
 
 let panel_motion = {Lui_motion.spatial_default with channels=[Position]}
 
-let surface_view m send s =
+let surface_view m send ~marked s =
   let x,y,w,h = s.frame in
   let name = surface_name s.id in
   let motion = match !win_drag with Wd_float (id,_,_) when id=s.id -> None | _ -> Some panel_motion in
@@ -2454,7 +2516,7 @@ let surface_view m send s =
             [text ~value:title ~foreground:ink ~font_size:"12" ~truncate:true ~white_space:`nowrap []])]
     | Free | Landing ->
       column ~key:name ~accessibility_identifier:name ~width:w ~height:h
-        [pane_view send ~font_size:m.font_size ~find:m.find ~floating:(s.kind=Free)
+        [pane_view send ~font_size:m.font_size ~find:m.find ~marked ~floating:(s.kind=Free)
            s.id (s.id=(active_tab m).focus)] in
   overlay_child ~x:(float x) ~y:(float (y-strip_height)) ~layer:s.z
     ~clamp_to_overlay:(s.kind=Capsule) ?motion child
@@ -2465,12 +2527,15 @@ let view _ctx model_s send : t =
         (fun m ->
            activate m;
            let t = active_tab m in
+           let marked = match m.preedit with
+             | Some ((`Pane _ as owner), text) when owner = text_target m -> text
+             | _ -> "" in
            let w, h = !window_px in
            let content =
              if t.zoomed_pane <> 0 && pane_exists t.zoomed_pane t.root then
-               pane_view send ~font_size:m.font_size ~find:m.find ~zoomed:true t.zoomed_pane (t.focus=t.zoomed_pane)
+               pane_view send ~font_size:m.font_size ~find:m.find ~marked ~zoomed:true t.zoomed_pane (t.focus=t.zoomed_pane)
              else
-               node_view send ~font_size:m.font_size ~find:m.find ~landing:t.landing
+               node_view send ~font_size:m.font_size ~find:m.find ~marked ~landing:t.landing
                  ~w ~h:(max 0 (h - strip_height)) t.focus t.root
            in
            let surfaces = List.sort (fun a b -> compare a.id b.id) !panel_surfaces in
@@ -2480,7 +2545,7 @@ let view _ctx model_s send : t =
              "linear-gradient(165deg, #e9ecf7, #d8dce7)")
              [ strip_view m send;
                overlay ~grow:1.
-                 (content :: List.map (surface_view m send) surfaces @ overlays) ] in
+                 (content :: List.map (surface_view m send ~marked) surfaces @ overlays) ] in
            let find = Option.bind m.find (fun f -> Option.map (find_view send f) (find_box f)) in
            overlay ~grow:1. (base :: Option.to_list find @ Option.to_list (Option.map context_view m.menu)))
         model_s ]

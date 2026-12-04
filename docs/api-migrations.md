@@ -1,5 +1,43 @@
 # Terminal and pane input changes
 
+## Refresh-paced drawing and Metal statistics
+
+No config, session or daemon protocol change. Visible windows now sample
+springs and publish pending PTY output on display opportunities (targeting
+the window's reported refresh, up to 120 Hz). Socket reads and key forwarding
+still happen on wake; a quiet terminal does not repaint at the target rate.
+`MLREX_HEADLESS_HZ=120` selects an 8.33 ms **simulated** step for headless
+tests only (integers 1–120; default 60). It does not select a monitor mode.
+
+* `display_stats:` distinguishes Metal's positive drawable timestamp feedback
+  from app submissions. For example, where `displayed_frames=0 fps=0.00`
+  used to suggest a stopped display, a VM can now report
+  `displayed_frames=unavailable fps=unavailable submitted_frames=695 submitted_fps=59.63`.
+  Treat `unavailable` as missing, not as a number or an alias for
+  `submitted_fps`. Numeric `fps=0.00` remains valid when the counter has
+  previously received feedback but did not advance in the sample.
+* `frame_clock:` logs the target rate, **not** a measured rate.
+  In `LUI_FRAME_STATS=1`, `frame_stats.time_s` is now taken after asynchronous
+  Metal submission; `present_ms` times enqueue, not GPU completion or
+  scanout. Scripts timing visible changes should use the
+  [compositor probe](frame-pacing.md). `pump_stats` no longer emits fake
+  terminal activity for spring motion; for example `activity=1` in an
+  echo-only fixture is one received byte, not one animation step.
+
+## Terminal IME input
+
+No config, session, PTY protocol, or input-source migration is required. Marked
+text is now a transient pane overlay. The system candidate panel anchors to
+the focused cursor cell; composing keys no longer double as terminal control
+bytes. For example, Return that confirms `日本` delivers just the committed
+UTF-8; a subsequent ordinary Return still delivers `\r`.
+
+In `MLREX_SCRIPT`, `type:TEXT` remains a **commit**. To test a composition,
+use `editing:ni,backspace,editing:,type:你,ime-area`; `editing:` clears the
+preedit, and `ime-area` reads the logical rectangle back from SDL. `left` and
+`backspace` inject ordinary special keys. See [IME verification](ime.md) for
+automated and real input-source checks.
+
 ## Pane and tab controls
 
 Pane headers and tab controls now use compact icons with a rounded hover
@@ -23,8 +61,8 @@ with permission to post key events. It uses a temporary `MLREX_HOME`, a
 private PTY and a real Metal window. `LUI_FRAME_STATS=1` additionally logs
 `pump_stats: time_s=… activity=…` after a non-idle terminal pump, on the
 same monotonic clock as `frame_stats`. Activity counts output bytes in the
-benchmark, but also counts pane exits and flags animation in the general
-case. Neither record contains terminal content. See the
+benchmark, and also counts pane exits in the general case. Neither record
+contains terminal content. See the
 [before/after timings and endpoint](input-latency.md).
 
 ### Cursor and device queries during interactive programs

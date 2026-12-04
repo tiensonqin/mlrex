@@ -2,8 +2,10 @@ external unify : unit -> unit = "mlwin_unify"
 external move_window : float -> float -> unit = "mlwin_move_window"
 external frame : unit -> float * float * float * float = "mlwin_frame"
 external mouse_screen : unit -> float * float = "mlwin_mouse_screen"
+external screen_max_fps : nativeint -> int = "mlwin_screen_max_fps"
 external set_cursor : string -> unit = "mlwin_set_cursor"
 external confirm_open_uri : string -> bool = "mlwin_confirm_open_uri"
+external invalidate_ime_coordinates : nativeint -> unit = "mlwin_invalidate_ime_coordinates"
 
 module Socket_wake = struct
   external create : unit -> Unix.file_descr = "mlwin_wake_queue"
