@@ -84,8 +84,10 @@ horizontal pixel offset:
 - `⌘⌥←/→` scrolls the viewport by one column without changing focus
   ("peek"); `⌘⌥↑/↓` is reserved for future stack expansion.
 - Direct manipulation: horizontal wheel/trackpad scrolling over the content
-  area pans the viewport live (with the standard macOS rubber-band feel
-  approximated by a spring settling onto the nearest column boundary).
+  area pans the viewport live. A spring settles to an adjacent boundary
+  with a bias toward the last movement: crossing one fifth of the gap to
+  the next stop is enough, including when the trailing stop is closer
+  than a full column. The tiled column uses the same rule for its rows.
   Shift-wheel is NOT required — horizontal scroll events from trackpads pan
   directly; a vertical wheel over the strip still scrolls the hovered
   pane's terminal scrollback. Mouse-users without horizontal scrolling can
@@ -102,6 +104,9 @@ horizontal pixel offset:
   spring vocabulary as split-open today, extended to horizontal translation.
 - Closing a column springs its width to zero while later columns slide
   left; closing the last pane of a column in a stack collapses the column.
+- Detaching a pane keeps surviving content at the viewport's leading edge
+  where possible. Cards spring from their previous window positions into
+  the shortened strip; the floating panel is independent of that spring.
 - Undo-close reopens the column at its original strip position.
 - The viewport offset is part of the animated state: mode switches
   (tiled ↔ scrolling) cross-fade/reposition rather than jumping, using one
@@ -120,8 +125,9 @@ uniform; per-column manual resize is out of scope.
 
 session.json gains per-tab: `layout_mode`, and for scrolling mode the pane
 order (column order, stack order within columns) plus the viewport offset
-rounded to the nearest column boundary. Restore reconstructs the same
-strip. Floating panes continue to persist as they do today.
+rounded to a column origin. During a wheel gesture this is the biased
+snap destination; otherwise the nearest stop is used. Restore clamps the
+origin to the reachable strip. Floating panes persist as they do today.
 
 ### Configuration
 

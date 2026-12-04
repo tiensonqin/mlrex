@@ -1,5 +1,28 @@
 # Terminal and pane input changes
 
+## Wheel snap targets and floating a strip pane
+
+Horizontal strip and vertical column wheel gestures still pan 1:1. After
+200 ms of quiet, the two stops surrounding the release position compete.
+Instead of always splitting their distance at 50%, the stop **in the last
+direction of movement** wins once the viewport has traversed **20% of
+the gap** from the opposite stop. This also applies to the shorter gap
+at the end; orthogonal wheel packets do not reverse the bias. Keyboard
+focus, peek, and terminal history routing are unchanged.
+
+For example, with 300-point columns, update a script starting at offset 0
+to expect `wheel:9:0` (90 points) to settle at 300, not 0; `wheel:5:0`
+still settles at 0. If the final stops are 300 and 480, moving back 40
+points from 480 settles at 300. Saving during the quiet interval uses the
+same destination; existing sessions and configuration require no migration.
+
+Floating a pane now keeps the leading visible content anchored as far as
+the remaining strip allows. Detaching an offscreen column to the left no
+longer scrolls a second column offscreen. If the removed last column
+filled the viewport, the previous column reveals its beginning. Cards
+reflow from their painted positions. A 12-point fade softens a text grid
+cut by the strip's left edge; it doesn't move the text or take input.
+
 ## Pointer feedback and drag release
 
 No configuration, session or terminal protocol migration is required.
@@ -39,8 +62,9 @@ Use SDL 3.4 or newer for this mapping: the older 3.2 Cocoa backend uses
 AppKit's legacy `deltaX/Y` rather than `scrollingDeltaX/Y`.
 
 Each pan packet interrupts the viewport spring. **200 ms** after the last
-pan packet, the viewport springs to the nearest reachable boundary,
-including the trailing limit when it lies between two item origins.
+pan packet, the viewport springs to a reachable boundary with the
+directional bias described above, including the trailing limit when it
+lies between two item origins.
 The app doesn't generate its own momentum. The bottom edge of an
 overflowing strip (or right edge of a scrolling column) now has a
 4-point proportional position indicator. It stays visible while there
@@ -128,8 +152,8 @@ of the new arrangement uses balanced columns and stacks.
   Column** select the corresponding *visible* column (including a sliver)
   and center it as far as the strip ends permit.
 * Horizontal wheel/trackpad motion over the strip pans it live. After
-  200 ms without horizontal input the viewport springs to the nearest
-  reachable column boundary or trailing limit. Vertical
+  200 ms without a pan packet the viewport springs to a nearby column
+  boundary or trailing limit as described above. Vertical
   deltas retain the hovered terminal's scrollback/mouse-report behavior.
   Floats remain above the strip and keep both axes of terminal input.
   A zoomed tile fills the window; unzoom to pan the strip.

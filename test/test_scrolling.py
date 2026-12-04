@@ -110,6 +110,8 @@ def viewport_and_routing(home):
         check(v, order, focus, px)
     assert "menu=true" in g
     assert rect(f, "pane-2-grid")[0] == 14 and "rect pane-1-grid " not in f
+    assert rect(a, "strip-left-fade") == (0, 34, 12, 386)
+    assert "rect strip-left-fade " not in c  # pane 2's prompt starts inside its own padding
 
     # Hover an unfocused grid. The vertical component must still scroll its
     # history and not change focus. Click after the wheel to inspect that PTY.
@@ -156,6 +158,32 @@ def persistence_float(home):
     assert (home / "reattached").exists()
 
 
+def float_reflow(home):
+    configure(home)
+    settle = ["idle"] * 24
+    actions = [a for cmd in ["split"]*4 + ["focus:left"]*4 + ["peek:right"]*2
+               for a in [cmd, *settle]]
+    before, first, anchored, early, later, end = drive(home, [
+        *actions, "inspect", "float", "inspect", *settle, "inspect",
+        # Pane 1 floated from entirely left of the viewport. Now detach
+        # pane 4 (the middle visible column), outside the floating panel.
+        "press:550:350", "up:550:350", "float", "inspect", "inspect", *settle, "inspect"], step=2)
+    check(before, "1,2,3,4,5", 1, 600)
+    for view in (first, anchored):
+        check(view, "2,3,4,5", 1, 300)
+        for pane in (3, 4, 5):
+            assert rect(view, f"pane-{pane}-grid") == rect(before, f"pane-{pane}-grid")
+    check(end, "2,3,5", 4, 180)
+    # The new strip's viewport is legal immediately, but its cards spring
+    # from their previous *screen* positions, not their new column indices.
+    x = lambda v, pane: rect(v, f"pane-{pane}-grid")[0]
+    assert 14 < x(early, 3) < x(later, 3) < x(end, 3) == 134
+    assert 614 > x(early, 5) > x(later, 5) > x(end, 5) == 434
+    for view in (early, later, end):
+        assert rect(view, "floating-1") == rect(first, "floating-1")
+        assert rect(view, "pane-5-grid")[1:] == rect(before, "pane-5-grid")[1:]
+
+
 def headers_and_overlays(home):
     configure(home)
     edge, split, above, wheel, moved = drive(home, [
@@ -173,6 +201,45 @@ def headers_and_overlays(home):
     assert layout(wheel)[1] == layout(above)[1] == layout(moved)[1] + 300
 
 
+def fade_routing(home):
+    configure(home)
+    cut, clicked = drive(home, ["split", "split", "split", "inspect", "right:3:98", "inspect"])
+    assert rect(cut, "strip-left-fade") == (0, 34, 12, 386)
+    # At offset 480 even the first 3 points still route to the clipped pane 2.
+    assert "menu=true" in clicked and "focus=2 " in clicked
+
+
+def float_oversized(home):
+    configure(home, width=800)
+    settle = ["idle"] * 24
+    before, panned, early, later, after = drive(home, [
+        "split", *settle, "split", *settle, "inspect", "move:190:130", "wheel:2:0", "inspect",
+        "float", "inspect", "inspect", *settle, "inspect"], step=2)
+    check(before, "1,2,3", 3, 1600)
+    check(panned, "1,2,3", 3, 1620)
+    # Don't hold an out-of-range viewport until the wheel deadline. Let
+    # the predecessor reflow immediately and settle with its prompt visible.
+    for view in (early, later, after):
+        check(view, "1,2", 3, 800)
+    assert rect(early, "pane-2-grid")[0] < rect(later, "pane-2-grid")[0] < 14
+    assert rect(after, "pane-2-grid") == rect(before, "pane-3-grid")
+
+
+def snap_boundaries(home):
+    configure(home)
+    # Reachable stops are 0, 300 and 480 (not 600). Both directions use
+    # one fifth of the *local* interval, including that shorter last one.
+    deltas = [-35, -36.25, -59, -60, 90, 35, 36.25, -480, 390]
+    expected = [480, 300, 300, 0, 300, 300, 480, 0, 480]
+    views = drive(home, ["split", "split", "split", "move:35:98",
+                         *(a for d in deltas for a in (f"wheel:{d/10}:0", "idle", "inspect"))])
+    for view, px in zip(views, expected, strict=True):
+        check(view, "1,2,3,4", 4, px)
+    # Closing before the quiet deadline must save the same eventual stop.
+    drive(home, ["move:190:130", "wheel:-4:0", "closewindow"], step=2)
+    assert state(home)["windows"][0]["tabs"][0]["viewport_offset"] == 300
+
+
 def motion(home):
     configure(home, width=200)
     settle = ["idle"] * 24
@@ -181,7 +248,7 @@ def motion(home):
         "closepane", "inspect", "inspect", *settle, "inspect", "undo", *settle,
         "layout", "inspect", "inspect", *settle, "inspect",
         "layout", *settle, "split", *settle, "focus:right", *settle, "move:60:92",
-        "wheel:-4.125:0", "inspect", "idle", "idle", "idle", "wheel:0.2:0", "inspect",
+        "wheel:-4.325:0", "inspect", "idle", "idle", "idle", "wheel:0.2:0", "inspect",
         "idle", "idle", "idle", "wheel:0:0.25", "idle", "idle", "idle", "inspect",
         "idle", "idle", "idle", "inspect", "wheel:-0.125:0", "inspect", "idle", "inspect", *settle, "inspect",
         "right:300:416", "inspect"], step=2)
@@ -193,21 +260,22 @@ def motion(home):
     assert width(c, 3) > width(d, 3) > width(e, 3) and "rect pane-3-grid " not in f
     assert 172 < width(g, 1) < width(h, 1) < width(i, 1)
     # The 720-point viewport starts at its trailing limit, 80. A sub-notch
-    # reversal 167ms into the gesture renews the full 200ms quiet interval.
-    for view, pos in [(first, 38.75), (second, 40.75), (held, 40.75), (end, 80)]:
+    # reversal renews the quiet interval and biases the snap toward 80,
+    # even though 38.75 is nearer 0. Interrupting it toward 0 reverses it.
+    for view, pos in [(first, 36.75), (second, 38.75), (held, 38.75), (end, 0)]:
         assert layout(view)[1:3] == (pos, pos), view
         x, y, w, h = rect(view, "strip-scroll-indicator")
         assert (y, w, h) == (414, 644, 4) and abs(x - (2 + pos / 80 * 72)) <= .51
-    assert 40.75 < layout(snapping)[1] < layout(snapping)[2] == 80
+    assert 38.75 < layout(snapping)[1] < layout(snapping)[2] == 80
     stopped, target = layout(interrupted)[1:3]
-    assert 40.75 < stopped == target < 80 and layout(again)[1:3] == (stopped, stopped)
+    assert 38.75 < stopped == target < 80 and layout(again)[1:3] == (stopped, stopped)
     assert rect(second, "pane-2-grid")[0] == rect(first, "pane-2-grid")[0] - 2
     assert "menu=true" in clicked  # the thumb didn't swallow the right-click
 
 
 if __name__ == "__main__":
-    for case in [mode_tabs, legacy_and_auto, order_undo, viewport_and_routing, persistence_float,
-                 headers_and_overlays, motion]:
+    for case in [mode_tabs, legacy_and_auto, order_undo, viewport_and_routing, persistence_float, float_reflow,
+                 float_oversized, headers_and_overlays, fade_routing, snap_boundaries, motion]:
         with tempfile.TemporaryDirectory() as temp, server(Path(temp)):
             case(Path(temp))
         print(f"OK: {case.__name__}")

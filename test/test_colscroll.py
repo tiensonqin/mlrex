@@ -111,6 +111,19 @@ def spring(home):
     check(clicked, "1:2", 1, 0)
 
 
+def snap_boundaries(home):
+    configure(home, 240)
+    # Stops at 0, 240 and 334; positive SDL.y travels toward earlier rows.
+    deltas = [18, 20, 47, 48, -72, -19]
+    expected = [334, 240, 240, 0, 240, 334]
+    views = drive(home, ["splitdown", "splitdown", "ctrl-shift-s", "move:190:130",
+                         *(a for d in deltas for a in (f"wheel:{d/10}", "idle", "inspect"))])
+    for view, px in zip(views, expected, strict=True):
+        check(view, "1:2:3", 3, px, height=240)
+    drive(home, ["move:190:130", "wheel:2", "closewindow"], step=2)
+    assert state(home)["windows"][0]["tabs"][0]["column_scroll"]["offset"] == 240
+
+
 def restore_and_horizontal(home):
     configure(home, 220)
     a, strip, ignored, back, other = drive(home, [
@@ -162,7 +175,7 @@ def headers_and_dividers(home):
 
 
 if __name__ == "__main__":
-    for case in (toggle_auto, focus_follow, nested_clip, wheels_and_history, spring,
+    for case in (toggle_auto, focus_follow, nested_clip, wheels_and_history, spring, snap_boundaries,
                  restore_and_horizontal, surviving_anchor, headers_and_dividers):
         with tempfile.TemporaryDirectory() as tmp, server(Path(tmp)):
             case(Path(tmp))

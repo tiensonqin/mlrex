@@ -231,11 +231,12 @@ let spring at = {cur=at; target=at; vel=0.; closing_pane=0; px_extent=0}
 type frame = int * int * int * int
 type transition = { source : (int,frame) Hashtbl.t; progress : anim }
 type pan_sample = { delta : float; time : float }
+type pan = { until : float; direction : int }  (* last nonzero viewport movement *)
 type strip_motion = {
-  offset : anim; mutable pan_until : float option; mutable transition : transition option;
+  offset : anim; mutable pan : pan option; mutable transition : transition option;
   mutable metrics : (int * int) option;
 }
-let strip_motion px = {offset=spring (float px); pan_until=None; transition=None; metrics=None}
+let strip_motion px = {offset=spring (float px); pan=None; transition=None; metrics=None}
 
 (* In a binary tiled layout a rectangular stack is the largest subtree of
    up/down splits containing the anchor. Never flatten a sideways fork:
@@ -552,20 +553,33 @@ let limit_offset axis px = Float.max 0. (Float.min px (float (axis.count * axis.
 (* Compare reachable positions: the last interval can be shorter than an
    item. Return the column/row origin for the session format; scroll_to
    clamps that origin to the trailing edge of the live viewport. *)
-let snap_origin axis px =
+let snap_origin motion axis =
+  let px = if motion.pan=None then motion.offset.target else motion.offset.cur in
   let px = limit_offset axis px and item = float axis.item in
   let lo = floor (px /. item) *. item in
   let hi = lo +. item in
-  if px = lo || px -. lo < limit_offset axis hi -. px then lo else hi
+  let left = px -. lo and right = limit_offset axis hi -. px in
+  if px = lo then lo else
+  (* Advance after one fifth of the reachable gap in the most recent
+     direction. Without a gesture, use ordinary nearest-stop rounding. *)
+  let threshold = (left +. right) /. 5. in
+  let toward_hi = match motion.pan with
+    | Some p when p.direction > 0 -> left >= threshold
+    | Some p when p.direction < 0 -> right < threshold
+    | _ -> left >= right in
+  if toward_hi then hi else lo
 
 let scroll_to motion axis px =
-  motion.pan_until <- None;
+  motion.pan <- None;
   motion.offset.target <- limit_offset axis px
 
 let direct_pan motion axis sample =
   let a = motion.offset in
-  a.cur <- limit_offset axis (a.cur +. sample.delta); a.target <- a.cur; a.vel <- 0.;
-  motion.pan_until <- Some (sample.time +. 0.200)
+  let px = limit_offset axis (a.cur +. sample.delta) in
+  let direction = if px <> a.cur then Float.compare px a.cur else
+    Option.fold ~none:0 ~some:(fun p -> p.direction) motion.pan in
+  a.cur <- px; a.target <- px; a.vel <- 0.;
+  motion.pan <- Some {until=sample.time +. 0.200; direction}
 
 let reveal_item motion axis index =
   motion.offset.target <- limit_offset axis motion.offset.target;
@@ -622,7 +636,7 @@ module Session = struct
       visit t.root;
       Option.map (fun id ->
         let axis = vertical_axis m col and motion = col.vertical in
-        let px = if motion.pan_until<>None then snap_origin axis motion.offset.cur else motion.offset.target in
+        let px = if motion.pan<>None then snap_origin motion axis else motion.offset.target in
         "column_scroll",Obj ["pane",Int id; "offset",Int (int_of_float (limit_offset axis px))])
         (List.find_opt (fun id -> not (Hashtbl.mem closing id)) col.rows)) in
     let tab (t:tab) = Obj (["title",Str t.custom_title; "tree",encode_node t.root;
@@ -631,8 +645,8 @@ module Session = struct
                      (if t.layout = Tile then [] else let cols = columns_of t.root in
                        ["columns",Arr (List.map (fun stack -> Arr (List.map (fun id -> Int id) stack))
                                            cols);
-                        "viewport_offset",Int (int_of_float (snap_origin
-                          (horizontal_axis m (List.length cols)) t.motion.offset.target))]) @
+                        "viewport_offset",Int (int_of_float (snap_origin t.motion
+                          (horizontal_axis m (List.length cols))))]) @
                      Option.to_list (column t) @
                      (if t.floating=[] then [] else ["floating",Arr (List.map panel t.floating)])) in
     Obj ["width",Int w; "height",Int h; "active",Int m.active; "tabs",Arr (List.map tab m.tabs)]
@@ -1084,9 +1098,28 @@ let add_float m ~detach =
   let panel = {pane=id; x=32+offset; y=24+offset;
                width=max 180 (min 680 (w*2/3)); height=max 120 (min 460 ((h-strip_height)*2/3));
                layer; minimized=false} in
-  let root = if not detach then t.root else if t.layout=Scroll then
-    tree_of_columns (without_pane id (columns_of t.root))
-    else Option.value ~default:Empty (remove_leaf id t.root) in
+  let root = if not detach then t.root else if t.layout=Scroll then begin
+    let cols = columns_of t.root in
+    let kept = without_pane id cols in
+    let axis = horizontal_axis m (List.length kept) in
+    let a = t.motion.offset in
+    (* Keep the same content at the viewport's leading edge. Only the
+       part of a removed column to its left shifts that edge; detaching
+       one row from a stack doesn't shift it at all. *)
+    let px = match locate id cols with
+      | Some (c,_,[_]) ->
+        let left = float (c * axis.item) in
+        if c=axis.count && a.cur>=left then
+          (* No visible survivor: show the previous column's prompt, not
+             its trailing slice, if it too is wider than the window. *)
+          float (max 0 (c-1) * axis.item)
+        else a.cur -. Float.max 0. (Float.min (float axis.item) (a.cur -. left))
+      | _ -> a.cur in
+    a.cur <- limit_offset axis px; a.target <- a.cur; a.vel <- 0.;
+    (* The card transition animates from the old window rectangles. No
+       second spring toward the floated pane's old focus target is needed. *)
+    tree_of_columns kept
+  end else Option.value ~default:Empty (remove_leaf id t.root) in
   replace_tab m {t with root; focus=id; zoomed_pane=(if detach then 0 else t.zoomed_pane);
                         landing=None; floating=floating @ [panel]}
 
@@ -1251,7 +1284,7 @@ let rec update_inner model action =
     let t = active_tab model in
     let layout = if t.layout=Tile then Scroll else Tile in
     if layout=Tile then begin
-      let a = t.motion.offset in a.cur <- 0.; a.target <- 0.; a.vel <- 0.; t.motion.pan_until <- None
+      let a = t.motion.offset in a.cur <- 0.; a.target <- 0.; a.vel <- 0.; t.motion.pan <- None
     end;
     replace_tab model {t with layout; zoomed_pane=0}
   | Toggle_column_scroll ->
@@ -1980,12 +2013,12 @@ let sync_sizes () =
    before the most recent wheel event. *)
 let service_pan_deadlines m ~now =
   let next = ref Float.infinity in
-  let service motion axis = match motion.pan_until with
+  let service motion axis = match motion.pan with
     | None -> ()
-    | Some deadline when now < deadline -> next := min !next deadline
+    | Some p when now < p.until -> next := min !next p.until
     | Some _ ->
       let axis = axis () in
-      scroll_to motion axis (snap_origin axis motion.offset.cur);
+      scroll_to motion axis (snap_origin motion axis);
       layout_dirty := true in
   List.iter (fun t ->
     service t.motion (fun () -> horizontal_axis m (List.length (columns_of t.root)));
@@ -1993,7 +2026,7 @@ let service_pan_deadlines m ~now =
   !next
 
 let animating m =
-  let moving motion = motion.pan_until=None &&
+  let moving motion = motion.pan=None &&
     (motion.offset.cur<>motion.offset.target || motion.offset.vel<>0.) in
   List.exists (fun (t : tab) ->
       let rec go = function
@@ -2050,7 +2083,7 @@ let step_animations m ~dt =
   let step_viewport motion =
     let a = motion.offset in
     let before = a.cur -. a.target in
-    if motion.pan_until=None && spring_tick dt a ignore then begin
+    if motion.pan=None && spring_tick dt a ignore then begin
       dirty := true;
       (* A scroll ends at the requested edge rather than exposing a sliver
          of empty strip on the spring's first overshoot. *)
@@ -2498,7 +2531,7 @@ let win_wheel ~now dx dy mods =
      Keep its existing pan alive without taking that axis from the grid. *)
   let pan = y>=float strip_height && surface_at x y=None &&
     Option.exists (fun m -> let t=active_tab m in t.layout=Scroll && t.zoomed_pane=0 &&
-      (dx<>0. || (dy<>0. && t.motion.pan_until<>None))) !latest_model in
+      (dx<>0. || (dy<>0. && t.motion.pan<>None))) !latest_model in
   let pan_y = not mods.shift && surface_at x y=None &&
     (match !projected_column,!latest_model with
      | Some (((_,top,_,height) as bounds),_),Some m when contains bounds x y ->
@@ -2508,9 +2541,9 @@ let win_wheel ~now dx dy mods =
           Partial cards, the header, and an in-flight gesture pan the strip.
           Shift always goes through the normal terminal scrollback path. *)
        let hovered = pane_at x y in
-       (dy<>0. || (dx<>0. && motion.pan_until<>None)) &&
+       (dy<>0. || (dx<>0. && motion.pan<>None)) &&
        axis.item * axis.count > height && Option.exists (Hashtbl.mem column_hit_rects) hovered &&
-       not (motion.pan_until=None && motion.offset.cur=motion.offset.target && motion.offset.vel=0. &&
+       not (motion.pan=None && motion.offset.cur=motion.offset.target && motion.offset.vel=0. &&
          Option.exists (fun id ->
            match Hashtbl.find_opt registry id,Hashtbl.find_opt pane_rects id with
            | Some rt,Some (_,py,_,h) when cell_at_pixel id rt x y<>None ->
@@ -3136,11 +3169,15 @@ let surface_view m send ~marked s =
 let positioned_tiles m send t marked =
   let cards = ref [] and w,h = !(m.dimensions) in
   let bounds = 0,strip_height,w,max 0 (h-strip_height) in
-  let dx = Option.value ~default:0. !projected_offset in
+  let dx = subpixel (Option.value ~default:0. !projected_offset) in
+  let clipped_text = ref false in
   let card id = match Hashtbl.find_opt pane_rects id with
-    | Some frame when Some id<>t.landing && intersects bounds frame && not (Hashtbl.mem column_hit_rects id) ->
+    | Some ((x,_,width,_) as frame) when Some id<>t.landing && intersects bounds frame &&
+                                         not (Hashtbl.mem column_hit_rects id) ->
+      let cut = dx -. float x in
+      if t.layout=Scroll && cut > float inset && cut < float (width-inset) then clipped_text := true;
       cards := positioned_card send ~font_size:m.font_size ~find:m.find ~marked
-        ~origin:(subpixel dx,float strip_height) t.focus id frame :: !cards
+        ~origin:(dx,float strip_height) t.focus id frame :: !cards
     | _ -> () in
   iter_panes card t.root; List.iter (fun (id,_) -> card id) t.exiting;
   (match t.column_scroll,!projected_column with
@@ -3149,7 +3186,14 @@ let positioned_tiles m send t marked =
      cards := overlay_child ~x:(float x) ~y:(float (y-strip_height)) ~clamp_to_overlay:false
        (column ~width ~height [rows]) :: !cards
    | _ -> ());
-  overlay ~grow:1. (column ~grow:1. [] :: List.rev !cards) |> clip_overflow
+  (* Soften glyphs that cross the window edge without moving the grid or
+     changing its hit coordinates. This layer stays below floating panels. *)
+  let edge = if not !clipped_text then [] else
+    [overlay_child ~x:0. ~y:0. (row ~accessibility_identifier:"strip-left-fade"
+      ~width:(min w 12) ~height:(h-strip_height) ~background:(tone
+        "linear-gradient(90deg, #14151f, #14151f00)"
+        "linear-gradient(90deg, #f6f6f2, #f6f6f200)") [])] in
+  overlay ~grow:1. (column ~grow:1. [] :: List.rev_append !cards edge) |> clip_overflow
 
 (* A painted position indicator, not a scrollbar widget: the window router
    continues to hit the underlying pane. Coordinates are local to content,
@@ -3213,7 +3257,6 @@ let view _ctx model_s send : t =
 
 let update model action =
   activate model;
-  let previous_offset = rounded (Option.value ~default:0. !projected_offset) in
   let m = update_inner model action in
   if m.tabs != model.tabs || m.active <> model.active then layout_dirty := true;
   let old = active_tab model and t = active_tab m in
@@ -3222,17 +3265,20 @@ let update model action =
      motion compose rather than fighting over the x position of each card. *)
   let needs_transition old = old.layout<>t.layout || (t.layout=Scroll && old.root!=t.root) in
   let previous = if old.tab_id=t.tab_id then
-    (if needs_transition old then Some (old,previous_offset) else None)
+    (if needs_transition old then Some old else None)
     else List.find_mapi (fun i old ->
       if old.tab_id=t.tab_id && needs_transition old then begin
         (* Undo may reactivate a different tab. Its geometry, not the tab
            that issued Undo, supplies the insertion's starting frame. *)
         activate {model with active=i};
-        Some (old,rounded (Option.value ~default:0. !projected_offset))
+        Some old
       end else None) model.tabs in
-  Option.iter (fun (old,previous_offset) ->
+  Option.iter (fun old ->
     let source = Hashtbl.create (Hashtbl.length pane_rects) in
-    let offset = if t.layout=Scroll && t.zoomed_pane=0 then previous_offset else 0 in
+    (* The old frames are in window coordinates. Express them relative to
+       the new viewport (which may have been rebased on detach), so the
+       first structural spring sample still paints exactly those frames. *)
+    let offset = if t.layout=Scroll && t.zoomed_pane=0 then rounded t.motion.offset.cur else 0 in
     let save id = Option.iter (fun (x,y,w,h) -> Hashtbl.replace source id (x+offset,y,w,h))
       (Hashtbl.find_opt pane_rects id) in
     iter_panes save old.root; List.iter (fun (id,_) -> save id) old.exiting;
